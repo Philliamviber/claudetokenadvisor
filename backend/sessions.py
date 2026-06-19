@@ -1,0 +1,265 @@
+"""
+Group parsed events into:
+  - Prompts (1 user msg + all assistant turns until next user msg)
+  - CC sessions (per JSONL file / sessionId)
+  - 5-hour rolling usage windows (gap-based)
+  - Weekly per-model buckets
+Subagent tokens roll up into parent prompt AND tracked separately.
+"""
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Optional
+from .db import get_conn, upsert_prompt, upsert_session, upsert_window
+from .pricing import compute_turn_cost
+
+logger = logging.getLogger(__name__)
+
+WINDOW_DURATION = timedelta(hours=5)
+WINDOW_GAP_THRESHOLD = timedelta(hours=5)  # no activity for 5h → new window
+
+
+def _parse_ts(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _sum_tokens(events: list[dict]) -> dict:
+    totals = {
+        "total_input_tokens": 0,
+        "total_output_tokens": 0,
+        "total_cache_read_tokens": 0,
+        "total_cache_write_5m_tokens": 0,
+        "total_cache_write_1h_tokens": 0,
+    }
+    cost = 0.0
+    model = None
+    for e in events:
+        totals["total_input_tokens"] += e.get("input_tokens", 0) or 0
+        totals["total_output_tokens"] += e.get("output_tokens", 0) or 0
+        totals["total_cache_read_tokens"] += e.get("cache_read_input_tokens", 0) or 0
+        totals["total_cache_write_5m_tokens"] += e.get("cache_write_5m_tokens", 0) or 0
+        totals["total_cache_write_1h_tokens"] += e.get("cache_write_1h_tokens", 0) or 0
+        nc = e.get("notional_cost")
+        if nc is not None:
+            cost += nc
+        if e.get("model"):
+            model = e["model"]
+    return totals, cost, model
+
+
+def build_prompts(events: list[dict]) -> list[dict]:
+    """
+    Group events into prompts.
+    A prompt = one user event + all subsequent assistant events until the next user event.
+    Subagent events (is_sidechain=1) are included in rollups.
+    """
+    # Sort by timestamp
+    sorted_events = sorted(
+        events,
+        key=lambda e: e.get("timestamp", ""),
+    )
+
+    prompts = []
+    i = 0
+    while i < len(sorted_events):
+        ev = sorted_events[i]
+        if ev["event_type"] != "user":
+            i += 1
+            continue
+
+        user_ev = ev
+        # Collect following assistant events until next user event
+        j = i + 1
+        turn_events = []
+        subagent_events = []
+        while j < len(sorted_events):
+            nev = sorted_events[j]
+            if nev["event_type"] == "user" and not nev.get("is_sidechain"):
+                break
+            if nev["event_type"] == "assistant":
+                if nev.get("is_sidechain"):
+                    subagent_events.append(nev)
+                else:
+                    turn_events.append(nev)
+            j += 1
+
+        all_assistant = turn_events + subagent_events
+        totals, cost, model = _sum_tokens(all_assistant)
+        sub_totals, _, _ = _sum_tokens(subagent_events)
+
+        # Determine dominant model (most expensive / most output)
+        if not model and turn_events:
+            model = turn_events[-1].get("model")
+
+        prompt = {
+            "prompt_uuid": user_ev["uuid"],
+            "session_id": user_ev["session_id"],
+            "window_id": None,  # filled in by assign_windows
+            "timestamp": user_ev["timestamp"],
+            "model": model,
+            "total_input_tokens": totals["total_input_tokens"],
+            "total_output_tokens": totals["total_output_tokens"],
+            "total_cache_read_tokens": totals["total_cache_read_tokens"],
+            "total_cache_write_5m_tokens": totals["total_cache_write_5m_tokens"],
+            "total_cache_write_1h_tokens": totals["total_cache_write_1h_tokens"],
+            "subagent_input_tokens": sub_totals["total_input_tokens"],
+            "subagent_output_tokens": sub_totals["total_output_tokens"],
+            "notional_cost": cost if cost > 0 else None,
+            "user_text": user_ev.get("user_text"),
+        }
+        prompts.append(prompt)
+        i = j if j > i else i + 1
+
+    return prompts
+
+
+def assign_windows(prompts: list[dict]) -> list[dict]:
+    """
+    Assign each prompt to a 5-hour rolling usage window.
+    A new window starts when there's a gap > 5h since the last event,
+    OR when the current window has exceeded 5h duration.
+    Returns list of window dicts.
+    """
+    if not prompts:
+        return []
+
+    sorted_prompts = sorted(prompts, key=lambda p: p.get("timestamp", ""))
+
+    windows: list[dict] = []
+    current_window_start: Optional[datetime] = None
+    current_window_id: Optional[str] = None
+    last_ts: Optional[datetime] = None
+
+    for prompt in sorted_prompts:
+        ts = _parse_ts(prompt["timestamp"])
+        if ts is None:
+            continue
+
+        # Start a new window if no current window, or gap > threshold, or duration exceeded
+        need_new = (
+            current_window_start is None
+            or (last_ts and (ts - last_ts) > WINDOW_GAP_THRESHOLD)
+            or (ts - current_window_start) > WINDOW_DURATION
+        )
+
+        if need_new:
+            current_window_start = ts
+            current_window_id = ts.isoformat()
+            windows.append({
+                "window_id": current_window_id,
+                "start_time": ts.isoformat(),
+                "end_time": ts.isoformat(),
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_cache_read_tokens": 0,
+                "total_cache_write_5m_tokens": 0,
+                "total_cache_write_1h_tokens": 0,
+                "notional_cost": 0.0,
+                "prompt_count": 0,
+            })
+
+        # Assign window to prompt
+        prompt["window_id"] = current_window_id
+
+        # Update window totals
+        w = windows[-1]
+        w["end_time"] = ts.isoformat()
+        w["total_input_tokens"] += prompt.get("total_input_tokens", 0) or 0
+        w["total_output_tokens"] += prompt.get("total_output_tokens", 0) or 0
+        w["total_cache_read_tokens"] += prompt.get("total_cache_read_tokens", 0) or 0
+        w["total_cache_write_5m_tokens"] += prompt.get("total_cache_write_5m_tokens", 0) or 0
+        w["total_cache_write_1h_tokens"] += prompt.get("total_cache_write_1h_tokens", 0) or 0
+        nc = prompt.get("notional_cost") or 0
+        w["notional_cost"] = (w.get("notional_cost") or 0) + nc
+        w["prompt_count"] += 1
+
+        last_ts = ts
+
+    return windows
+
+
+def build_cc_sessions(events: list[dict]) -> list[dict]:
+    """Group events into CC sessions (one per unique session_id)."""
+    by_session: dict[str, list[dict]] = {}
+    file_by_session: dict[str, str] = {}
+    for ev in events:
+        sid = ev.get("session_id", "")
+        by_session.setdefault(sid, []).append(ev)
+        file_by_session[sid] = ev.get("file_path", "")
+
+    sessions = []
+    for sid, evs in by_session.items():
+        sorted_evs = sorted(evs, key=lambda e: e.get("timestamp", ""))
+        totals, cost, _ = _sum_tokens(
+            [e for e in sorted_evs if e["event_type"] == "assistant"]
+        )
+        cwd = next((e.get("cwd") for e in sorted_evs if e.get("cwd")), None)
+        branch = next((e.get("git_branch") for e in sorted_evs if e.get("git_branch")), None)
+        sessions.append({
+            "session_id": sid,
+            "file_path": file_by_session[sid],
+            "cwd": cwd,
+            "git_branch": branch,
+            "start_time": sorted_evs[0]["timestamp"] if sorted_evs else None,
+            "end_time": sorted_evs[-1]["timestamp"] if sorted_evs else None,
+            "event_count": len(sorted_evs),
+            **totals,
+            "notional_cost": cost if cost > 0 else None,
+        })
+    return sessions
+
+
+def rebuild_all():
+    """
+    Full rebuild of prompts, sessions, windows from events already in DB.
+    Called after parse_all().
+    """
+    conn = get_conn()
+    try:
+        # Fetch all events
+        rows = conn.execute(
+            "SELECT * FROM events ORDER BY timestamp"
+        ).fetchall()
+        events = [dict(r) for r in rows]
+        logger.info("Rebuilding sessions/prompts/windows from %d events", len(events))
+
+        # Build CC sessions
+        cc_sessions = build_cc_sessions(events)
+        for s in cc_sessions:
+            upsert_session(conn, s)
+
+        # Build prompts per session
+        all_prompts = []
+        by_session: dict[str, list[dict]] = {}
+        for ev in events:
+            by_session.setdefault(ev["session_id"], []).append(ev)
+
+        for sid, evs in by_session.items():
+            prompts = build_prompts(evs)
+            all_prompts.extend(prompts)
+
+        # Assign windows globally (across all sessions)
+        windows = assign_windows(all_prompts)
+        for w in windows:
+            upsert_window(conn, w)
+
+        # Persist prompts (now with window_id)
+        for p in all_prompts:
+            upsert_prompt(conn, p)
+
+        conn.commit()
+        logger.info(
+            "Rebuild complete: %d sessions, %d prompts, %d windows",
+            len(cc_sessions), len(all_prompts), len(windows),
+        )
+        return {
+            "sessions": len(cc_sessions),
+            "prompts": len(all_prompts),
+            "windows": len(windows),
+        }
+    finally:
+        conn.close()

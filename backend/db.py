@@ -1,0 +1,277 @@
+"""
+SQLite schema + idempotent upsert functions.
+All upserts are keyed on uuid/requestId so re-ingest never double-counts.
+"""
+import sqlite3
+import logging
+from pathlib import Path
+from typing import Optional
+from .config import DB_PATH
+
+logger = logging.getLogger(__name__)
+
+DDL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid          TEXT NOT NULL UNIQUE,
+    request_id    TEXT,
+    session_id    TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    event_type    TEXT NOT NULL,        -- 'user' | 'assistant' | 'system' | 'summary'
+    timestamp     TEXT NOT NULL,
+    model         TEXT,
+    is_sidechain  INTEGER NOT NULL DEFAULT 0,
+    cwd           TEXT,
+    git_branch    TEXT,
+    version       TEXT,
+    entrypoint    TEXT,
+    user_type     TEXT,
+    parent_uuid   TEXT,
+    -- token counts
+    input_tokens           INTEGER DEFAULT 0,
+    output_tokens          INTEGER DEFAULT 0,
+    cache_read_input_tokens INTEGER DEFAULT 0,
+    cache_write_5m_tokens  INTEGER DEFAULT 0,
+    cache_write_1h_tokens  INTEGER DEFAULT 0,
+    -- computed notional cost (USD, nullable when model unknown)
+    notional_cost REAL,
+    -- raw user content text (truncated at 10000 chars for privacy)
+    user_text     TEXT,
+    -- full raw JSON blob (for drill-down)
+    raw_json      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_session   ON events(session_id);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_type      ON events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_sidechain ON events(is_sidechain);
+
+CREATE TABLE IF NOT EXISTS prompts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt_uuid     TEXT NOT NULL UNIQUE,  -- uuid of the triggering user event
+    session_id      TEXT NOT NULL,
+    window_id       TEXT,                  -- FK to windows.window_id
+    timestamp       TEXT NOT NULL,
+    model           TEXT,
+    -- aggregated token counts across all assistant turns in this prompt
+    total_input_tokens           INTEGER DEFAULT 0,
+    total_output_tokens          INTEGER DEFAULT 0,
+    total_cache_read_tokens      INTEGER DEFAULT 0,
+    total_cache_write_5m_tokens  INTEGER DEFAULT 0,
+    total_cache_write_1h_tokens  INTEGER DEFAULT 0,
+    -- subagent subtotals
+    subagent_input_tokens        INTEGER DEFAULT 0,
+    subagent_output_tokens       INTEGER DEFAULT 0,
+    notional_cost                REAL,
+    user_text                    TEXT,
+    review_id                    INTEGER   -- FK to reviews
+);
+
+CREATE INDEX IF NOT EXISTS idx_prompts_session  ON prompts(session_id);
+CREATE INDEX IF NOT EXISTS idx_prompts_window   ON prompts(window_id);
+CREATE INDEX IF NOT EXISTS idx_prompts_ts       ON prompts(timestamp);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id   TEXT PRIMARY KEY,
+    file_path    TEXT NOT NULL,
+    cwd          TEXT,
+    git_branch   TEXT,
+    start_time   TEXT,
+    end_time     TEXT,
+    event_count  INTEGER DEFAULT 0,
+    total_input_tokens          INTEGER DEFAULT 0,
+    total_output_tokens         INTEGER DEFAULT 0,
+    total_cache_read_tokens     INTEGER DEFAULT 0,
+    total_cache_write_5m_tokens INTEGER DEFAULT 0,
+    total_cache_write_1h_tokens INTEGER DEFAULT 0,
+    notional_cost               REAL
+);
+
+CREATE TABLE IF NOT EXISTS windows (
+    window_id    TEXT PRIMARY KEY,   -- ISO start timestamp
+    start_time   TEXT NOT NULL,
+    end_time     TEXT,
+    total_input_tokens          INTEGER DEFAULT 0,
+    total_output_tokens         INTEGER DEFAULT 0,
+    total_cache_read_tokens     INTEGER DEFAULT 0,
+    total_cache_write_5m_tokens INTEGER DEFAULT 0,
+    total_cache_write_1h_tokens INTEGER DEFAULT 0,
+    notional_cost               REAL,
+    prompt_count INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt_uuid     TEXT NOT NULL UNIQUE,
+    model_used      TEXT,
+    score           INTEGER,
+    verdict         TEXT,
+    cost_efficiency TEXT,
+    issues          TEXT,   -- JSON array
+    rewrite_suggestions TEXT, -- JSON array
+    claude_code_tips    TEXT, -- JSON array
+    syntax_hints        TEXT, -- JSON array
+    created_at      TEXT,
+    raw_response    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ingest_state (
+    file_path   TEXT PRIMARY KEY,
+    last_offset INTEGER NOT NULL DEFAULT 0,
+    last_mtime  REAL
+);
+"""
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_conn()
+    try:
+        conn.executescript(DDL)
+        conn.commit()
+        logger.info("Database initialized at %s", DB_PATH)
+    finally:
+        conn.close()
+
+
+def upsert_event(conn: sqlite3.Connection, event: dict):
+    """Idempotent insert-or-replace for a parsed event."""
+    conn.execute(
+        """
+        INSERT INTO events (
+            uuid, request_id, session_id, file_path, event_type, timestamp,
+            model, is_sidechain, cwd, git_branch, version, entrypoint, user_type, parent_uuid,
+            input_tokens, output_tokens, cache_read_input_tokens,
+            cache_write_5m_tokens, cache_write_1h_tokens,
+            notional_cost, user_text, raw_json
+        ) VALUES (
+            :uuid, :request_id, :session_id, :file_path, :event_type, :timestamp,
+            :model, :is_sidechain, :cwd, :git_branch, :version, :entrypoint, :user_type, :parent_uuid,
+            :input_tokens, :output_tokens, :cache_read_input_tokens,
+            :cache_write_5m_tokens, :cache_write_1h_tokens,
+            :notional_cost, :user_text, :raw_json
+        )
+        ON CONFLICT(uuid) DO UPDATE SET
+            notional_cost = excluded.notional_cost,
+            model = excluded.model
+        """,
+        event,
+    )
+
+
+def upsert_session(conn: sqlite3.Connection, session: dict):
+    conn.execute(
+        """
+        INSERT INTO sessions (
+            session_id, file_path, cwd, git_branch, start_time, end_time,
+            event_count, total_input_tokens, total_output_tokens,
+            total_cache_read_tokens, total_cache_write_5m_tokens, total_cache_write_1h_tokens,
+            notional_cost
+        ) VALUES (
+            :session_id, :file_path, :cwd, :git_branch, :start_time, :end_time,
+            :event_count, :total_input_tokens, :total_output_tokens,
+            :total_cache_read_tokens, :total_cache_write_5m_tokens, :total_cache_write_1h_tokens,
+            :notional_cost
+        )
+        ON CONFLICT(session_id) DO UPDATE SET
+            end_time = excluded.end_time,
+            event_count = excluded.event_count,
+            total_input_tokens = excluded.total_input_tokens,
+            total_output_tokens = excluded.total_output_tokens,
+            total_cache_read_tokens = excluded.total_cache_read_tokens,
+            total_cache_write_5m_tokens = excluded.total_cache_write_5m_tokens,
+            total_cache_write_1h_tokens = excluded.total_cache_write_1h_tokens,
+            notional_cost = excluded.notional_cost
+        """,
+        session,
+    )
+
+
+def upsert_prompt(conn: sqlite3.Connection, prompt: dict):
+    conn.execute(
+        """
+        INSERT INTO prompts (
+            prompt_uuid, session_id, window_id, timestamp, model,
+            total_input_tokens, total_output_tokens, total_cache_read_tokens,
+            total_cache_write_5m_tokens, total_cache_write_1h_tokens,
+            subagent_input_tokens, subagent_output_tokens,
+            notional_cost, user_text
+        ) VALUES (
+            :prompt_uuid, :session_id, :window_id, :timestamp, :model,
+            :total_input_tokens, :total_output_tokens, :total_cache_read_tokens,
+            :total_cache_write_5m_tokens, :total_cache_write_1h_tokens,
+            :subagent_input_tokens, :subagent_output_tokens,
+            :notional_cost, :user_text
+        )
+        ON CONFLICT(prompt_uuid) DO UPDATE SET
+            window_id = excluded.window_id,
+            total_input_tokens = excluded.total_input_tokens,
+            total_output_tokens = excluded.total_output_tokens,
+            total_cache_read_tokens = excluded.total_cache_read_tokens,
+            total_cache_write_5m_tokens = excluded.total_cache_write_5m_tokens,
+            total_cache_write_1h_tokens = excluded.total_cache_write_1h_tokens,
+            subagent_input_tokens = excluded.subagent_input_tokens,
+            subagent_output_tokens = excluded.subagent_output_tokens,
+            notional_cost = excluded.notional_cost
+        """,
+        prompt,
+    )
+
+
+def upsert_window(conn: sqlite3.Connection, window: dict):
+    conn.execute(
+        """
+        INSERT INTO windows (
+            window_id, start_time, end_time,
+            total_input_tokens, total_output_tokens, total_cache_read_tokens,
+            total_cache_write_5m_tokens, total_cache_write_1h_tokens,
+            notional_cost, prompt_count
+        ) VALUES (
+            :window_id, :start_time, :end_time,
+            :total_input_tokens, :total_output_tokens, :total_cache_read_tokens,
+            :total_cache_write_5m_tokens, :total_cache_write_1h_tokens,
+            :notional_cost, :prompt_count
+        )
+        ON CONFLICT(window_id) DO UPDATE SET
+            end_time = excluded.end_time,
+            total_input_tokens = excluded.total_input_tokens,
+            total_output_tokens = excluded.total_output_tokens,
+            total_cache_read_tokens = excluded.total_cache_read_tokens,
+            total_cache_write_5m_tokens = excluded.total_cache_write_5m_tokens,
+            total_cache_write_1h_tokens = excluded.total_cache_write_1h_tokens,
+            notional_cost = excluded.notional_cost,
+            prompt_count = excluded.prompt_count
+        """,
+        window,
+    )
+
+
+def get_ingest_state(conn: sqlite3.Connection, file_path: str) -> tuple[int, Optional[float]]:
+    row = conn.execute(
+        "SELECT last_offset, last_mtime FROM ingest_state WHERE file_path = ?",
+        (file_path,)
+    ).fetchone()
+    if row:
+        return row["last_offset"], row["last_mtime"]
+    return 0, None
+
+
+def set_ingest_state(conn: sqlite3.Connection, file_path: str, offset: int, mtime: float):
+    conn.execute(
+        """
+        INSERT INTO ingest_state (file_path, last_offset, last_mtime)
+        VALUES (?, ?, ?)
+        ON CONFLICT(file_path) DO UPDATE SET
+            last_offset = excluded.last_offset,
+            last_mtime = excluded.last_mtime
+        """,
+        (file_path, offset, mtime),
+    )

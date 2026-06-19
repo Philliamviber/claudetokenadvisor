@@ -1,0 +1,538 @@
+"""
+FastAPI application for ClaudeTokenAdvisor.
+Run with: uvicorn backend.api:app --reload --port 8000
+"""
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Optional
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+
+from .config import settings, load_pricing
+from .db import get_conn, init_db
+from .parser import parse_all
+from .sessions import rebuild_all
+from .limits import get_caps, all_known_tiers, detect_tier
+from .reviewer import get_cached_review, run_review, MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU
+from .export import export_windows_csv, export_sessions_csv, export_prompts_csv
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Run ingest on startup."""
+    logger.info("Startup: initializing DB and ingesting transcripts...")
+    try:
+        init_db()
+        parse_all()
+        rebuild_all()
+        logger.info("Startup ingest complete.")
+    except Exception as e:  # noqa: BLE001
+        logger.error("Startup ingest failed (non-fatal): %s", e)
+    yield
+
+
+app = FastAPI(
+    title="ClaudeTokenAdvisor",
+    description="Local web app to track and score Claude Code token usage",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------------------------------------------------------------------------
+# Helper
+# ---------------------------------------------------------------------------
+
+def _row_to_dict(row) -> dict:
+    return dict(row) if row else {}
+
+
+def _rows_to_list(rows) -> list[dict]:
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Routes: Windows
+# ---------------------------------------------------------------------------
+
+@app.get("/windows")
+def list_windows():
+    """List all 5-hour usage windows, newest first, with token/cost rollups."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM windows ORDER BY start_time DESC"
+        ).fetchall()
+        return {"windows": _rows_to_list(rows)}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Sessions
+# ---------------------------------------------------------------------------
+
+@app.get("/sessions")
+def list_sessions():
+    """List Claude Code sessions with start/end, cwd, branch, totals."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM sessions ORDER BY start_time DESC"
+        ).fetchall()
+        return {"sessions": _rows_to_list(rows)}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Prompts
+# ---------------------------------------------------------------------------
+
+@app.get("/prompts")
+def list_prompts(
+    window_id: Optional[str] = Query(None),
+    session_id: Optional[str] = Query(None),
+):
+    """List prompts filtered by window or session, with score if available."""
+    conn = get_conn()
+    try:
+        query = """
+            SELECT p.*, r.score AS review_score
+            FROM prompts p
+            LEFT JOIN reviews r ON r.prompt_uuid = p.prompt_uuid
+        """
+        params: list = []
+        conditions = []
+        if window_id:
+            conditions.append("p.window_id = ?")
+            params.append(window_id)
+        if session_id:
+            conditions.append("p.session_id = ?")
+            params.append(session_id)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY p.timestamp DESC"
+        rows = conn.execute(query, params).fetchall()
+        return {"prompts": _rows_to_list(rows)}
+    finally:
+        conn.close()
+
+
+@app.get("/prompts/{prompt_uuid}")
+def get_prompt(prompt_uuid: str):
+    """
+    Full drill-down: user text, per-turn usage, subagent rollup, cost breakdown,
+    and AI review result (if already run).
+    """
+    conn = get_conn()
+    try:
+        prompt_row = conn.execute(
+            "SELECT * FROM prompts WHERE prompt_uuid = ?", (prompt_uuid,)
+        ).fetchone()
+        if not prompt_row:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+
+        prompt = _row_to_dict(prompt_row)
+
+        # Per-turn events (assistant turns in this session after this user turn)
+        # We grab all assistant events for this session after the prompt timestamp
+        # and before the next user event timestamp
+        next_user = conn.execute(
+            """
+            SELECT timestamp FROM events
+            WHERE session_id = ? AND event_type = 'user' AND timestamp > ?
+            ORDER BY timestamp ASC LIMIT 1
+            """,
+            (prompt["session_id"], prompt["timestamp"]),
+        ).fetchone()
+        next_ts = next_user["timestamp"] if next_user else "9999-12-31"
+
+        turns = conn.execute(
+            """
+            SELECT uuid, timestamp, model, is_sidechain,
+                   input_tokens, output_tokens, cache_read_input_tokens,
+                   cache_write_5m_tokens, cache_write_1h_tokens, notional_cost
+            FROM events
+            WHERE session_id = ?
+              AND event_type = 'assistant'
+              AND timestamp >= ?
+              AND timestamp < ?
+            ORDER BY timestamp ASC
+            """,
+            (prompt["session_id"], prompt["timestamp"], next_ts),
+        ).fetchall()
+
+        # Cost formula breakdown
+        cost_breakdown = _build_cost_breakdown(prompt)
+
+        # Existing review
+        review = get_cached_review(prompt_uuid)
+
+        return {
+            "prompt": prompt,
+            "turns": _rows_to_list(turns),
+            "cost_breakdown": cost_breakdown,
+            "review": review,
+        }
+    finally:
+        conn.close()
+
+
+def _build_cost_breakdown(prompt: dict) -> dict:
+    """Build the cost formula breakdown for a prompt."""
+    from .pricing import compute_turn_cost, _rates  # noqa: PLC0415
+    model = prompt.get("model")
+    rates = _rates()
+    r = rates.get(model, {}) if model else {}
+
+    inp = prompt.get("total_input_tokens", 0) or 0
+    out = prompt.get("total_output_tokens", 0) or 0
+    cr = prompt.get("total_cache_read_tokens", 0) or 0
+    cw5 = prompt.get("total_cache_write_5m_tokens", 0) or 0
+    cw1 = prompt.get("total_cache_write_1h_tokens", 0) or 0
+
+    def dollars(tokens, rate):
+        return round(tokens * rate / 1_000_000, 6) if rate else None
+
+    return {
+        "model": model,
+        "model_known": model in rates if model else False,
+        "rates": r,
+        "components": {
+            "input": {"tokens": inp, "rate_per_1m": r.get("input"), "cost": dollars(inp, r.get("input", 0))},
+            "output": {"tokens": out, "rate_per_1m": r.get("output"), "cost": dollars(out, r.get("output", 0))},
+            "cache_read": {"tokens": cr, "rate_per_1m": r.get("cache_read"), "cost": dollars(cr, r.get("cache_read", 0))},
+            "cache_write_5m": {"tokens": cw5, "rate_per_1m": r.get("cache_write_5m"), "cost": dollars(cw5, r.get("cache_write_5m", 0))},
+            "cache_write_1h": {"tokens": cw1, "rate_per_1m": r.get("cache_write_1h"), "cost": dollars(cw1, r.get("cache_write_1h", 0))},
+        },
+        "total_notional_cost": prompt.get("notional_cost"),
+        "note": "Notional only — user is on Pro/Max subscription",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routes: AI Review
+# ---------------------------------------------------------------------------
+
+@app.post("/prompts/{prompt_uuid}/review")
+def trigger_review(
+    prompt_uuid: str,
+    model: str = Query(MODEL_SONNET),
+):
+    """
+    Run (or refresh) the AI advisory review for one prompt.
+    On-demand only — never called automatically.
+    """
+    if model not in (MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU):
+        model = MODEL_SONNET
+
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM prompts WHERE prompt_uuid = ?", (prompt_uuid,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+        prompt = _row_to_dict(row)
+    finally:
+        conn.close()
+
+    user_text = prompt.get("user_text") or ""
+    if not user_text.strip():
+        raise HTTPException(status_code=422, detail="Prompt text is empty")
+
+    token_summary = {k: prompt.get(k, 0) for k in (
+        "total_input_tokens", "total_output_tokens", "total_cache_read_tokens",
+        "total_cache_write_5m_tokens", "total_cache_write_1h_tokens", "notional_cost",
+    )}
+
+    result, error = run_review(
+        prompt_uuid=prompt_uuid,
+        prompt_text=user_text,
+        model_used=prompt.get("model"),
+        token_summary=token_summary,
+        review_model=model,
+    )
+
+    if error:
+        raise HTTPException(status_code=503, detail=error)
+
+    return {"review": result}
+
+
+# ---------------------------------------------------------------------------
+# Routes: Stats
+# ---------------------------------------------------------------------------
+
+@app.get("/stats")
+def get_stats(window_id: Optional[str] = Query(None)):
+    """Aggregated data for charts."""
+    conn = get_conn()
+    try:
+        # Build where clause
+        params_where = ""
+        params: list = []
+        if window_id:
+            params_where = "WHERE p.window_id = ?"
+            params.append(window_id)
+
+        # Tokens over time (per-prompt, chronological)
+        time_rows = conn.execute(
+            f"""
+            SELECT p.timestamp, p.model,
+                   p.total_input_tokens, p.total_output_tokens,
+                   p.total_cache_read_tokens,
+                   p.total_cache_write_5m_tokens + p.total_cache_write_1h_tokens AS total_cache_write_tokens,
+                   p.notional_cost
+            FROM prompts p
+            {params_where}
+            ORDER BY p.timestamp ASC
+            """,
+            params,
+        ).fetchall()
+
+        # Cost per prompt (top 20 most expensive)
+        cost_rows = conn.execute(
+            f"""
+            SELECT p.prompt_uuid, p.timestamp, p.model, p.notional_cost,
+                   p.total_input_tokens + p.total_output_tokens AS total_tokens
+            FROM prompts p
+            {params_where}
+            ORDER BY p.notional_cost DESC NULLS LAST
+            LIMIT 20
+            """,
+            params,
+        ).fetchall()
+
+        # Token split totals (for donut chart)
+        split_params = list(params)
+        split_row = conn.execute(
+            f"""
+            SELECT
+                SUM(p.total_input_tokens) AS total_input,
+                SUM(p.total_output_tokens) AS total_output,
+                SUM(p.total_cache_read_tokens) AS total_cache_read,
+                SUM(p.total_cache_write_5m_tokens + p.total_cache_write_1h_tokens) AS total_cache_write
+            FROM prompts p
+            {params_where}
+            """,
+            split_params,
+        ).fetchone()
+
+        return {
+            "tokens_over_time": _rows_to_list(time_rows),
+            "cost_per_prompt": _rows_to_list(cost_rows),
+            "token_split": _row_to_dict(split_row) if split_row else {},
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Current usage (Accounts-and-usage parity)
+# ---------------------------------------------------------------------------
+
+@app.get("/usage/current")
+def get_current_usage():
+    """
+    Active 5h window: tokens, % of cap (if known), reset countdown.
+    Weekly per-model totals.
+    """
+    conn = get_conn()
+    try:
+        now = datetime.now(timezone.utc)
+
+        # Active window = latest window whose end_time is within 5h of now
+        # (or the most recent window overall)
+        latest_window = conn.execute(
+            "SELECT * FROM windows ORDER BY start_time DESC LIMIT 1"
+        ).fetchone()
+
+        active_window = None
+        reset_in_seconds = None
+
+        if latest_window:
+            w = _row_to_dict(latest_window)
+            window_start = _parse_ts(w.get("start_time"))
+            if window_start:
+                window_end = window_start + timedelta(hours=5)
+                if now < window_end:
+                    active_window = w
+                    reset_in_seconds = int((window_end - now).total_seconds())
+
+        # Caps
+        caps = get_caps()
+        cap_5h = caps.get("window_5h_tokens")
+
+        # Weekly per-model (last 7 days)
+        week_ago = (now - timedelta(days=7)).isoformat()
+        model_rows = conn.execute(
+            """
+            SELECT model,
+                   SUM(total_input_tokens + total_output_tokens +
+                       total_cache_read_tokens + total_cache_write_5m_tokens +
+                       total_cache_write_1h_tokens) AS total_tokens,
+                   SUM(notional_cost) AS total_cost
+            FROM prompts
+            WHERE timestamp >= ?
+              AND model IS NOT NULL
+            GROUP BY model
+            ORDER BY total_tokens DESC
+            """,
+            (week_ago,),
+        ).fetchall()
+
+        weekly_per_model = []
+        for row in model_rows:
+            r = _row_to_dict(row)
+            model_name = r["model"]
+            cap = caps.get("weekly_per_model", {}).get(model_name)
+            pct = None
+            if cap and r["total_tokens"]:
+                pct = round(r["total_tokens"] / cap * 100, 1)
+            weekly_per_model.append({
+                **r,
+                "weekly_cap": cap,
+                "pct_of_weekly_cap": pct,
+            })
+
+        # Active window %
+        active_window_pct = None
+        if active_window and cap_5h:
+            used = (
+                (active_window.get("total_input_tokens") or 0)
+                + (active_window.get("total_output_tokens") or 0)
+                + (active_window.get("total_cache_read_tokens") or 0)
+                + (active_window.get("total_cache_write_5m_tokens") or 0)
+                + (active_window.get("total_cache_write_1h_tokens") or 0)
+            )
+            active_window_pct = round(used / cap_5h * 100, 1)
+
+        return {
+            "active_window": active_window,
+            "active_window_pct": active_window_pct,
+            "reset_in_seconds": reset_in_seconds,
+            "cap_5h_tokens": cap_5h,
+            "caps_known": caps.get("known", False),
+            "tier": caps.get("tier"),
+            "tier_label": caps.get("label"),
+            "weekly_per_model": weekly_per_model,
+            "caps": caps,
+        }
+    finally:
+        conn.close()
+
+
+def _parse_ts(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Routes: Settings
+# ---------------------------------------------------------------------------
+
+@app.get("/settings")
+def get_settings():
+    """Return current settings (never returns the API key value itself)."""
+    pricing = load_pricing()
+    return {
+        **settings.to_dict(),
+        "pricing": pricing,
+        "known_tiers": all_known_tiers(),
+        "detected_tier": detect_tier(),
+        "review_models": {
+            "default": "claude-sonnet-4-6",
+            "deep": "claude-opus-4-8",
+            "auto": "claude-haiku-4-5",
+        },
+    }
+
+
+@app.put("/settings")
+def update_settings(data: dict):
+    """Update mutable settings. Does not persist across server restart (no config file yet)."""
+    settings.update(data)
+    return {"ok": True, **settings.to_dict()}
+
+
+# ---------------------------------------------------------------------------
+# Routes: Export
+# ---------------------------------------------------------------------------
+
+@app.get("/export.csv")
+def export_csv(
+    scope: str = Query("windows"),
+    window_id: Optional[str] = Query(None),
+    session_id: Optional[str] = Query(None),
+):
+    """CSV export. scope=windows|sessions|prompts"""
+    if scope == "sessions":
+        content = export_sessions_csv()
+        filename = "sessions.csv"
+    elif scope == "prompts":
+        content = export_prompts_csv(window_id=window_id, session_id=session_id)
+        filename = "prompts.csv"
+    else:
+        content = export_windows_csv()
+        filename = "windows.csv"
+
+    return Response(
+        content=content,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes: Ingest
+# ---------------------------------------------------------------------------
+
+@app.post("/ingest")
+def trigger_ingest():
+    """Re-trigger a fresh parse + rebuild of all sessions/prompts/windows."""
+    try:
+        new_events = parse_all()
+        stats = rebuild_all()
+        return {
+            "ok": True,
+            "new_events": len(new_events),
+            **stats,
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.error("Ingest failed: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# Health check
+# ---------------------------------------------------------------------------
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
