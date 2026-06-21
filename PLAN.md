@@ -3,7 +3,7 @@
 > **Status:** PLANNING (tech-lead). This file is the source of truth for any agent
 > continuing this work. It is written to be self-contained — an agent that reads only
 > this file should understand the goal, the data, the architecture, and the next steps.
-> Repo home: `C:\Data\repo\claudetokenadvisor`. Last updated 2026-06-19.
+> Repo home: `C:\Data\repo\claudetokenadvisor`. Last updated 2026-06-21.
 
 ---
 
@@ -202,17 +202,116 @@ claudetokenadvisor/
   backend/
     parser.py        # walk configurable .claude/projects, parse JSONL → events (append-aware, skip-malformed)
     sessions.py      # group events into prompts, CC-sessions, 5h windows, weekly per-model buckets
-    pricing.py + pricing.json   # notional cost computation, per-model rates (editable)
+    pricing.py       # notional cost computation, per-model rates loaded from pricing.json
     limits.py        # Layer1 auto-detect tier from ~/.claude.json; shipped caps table; user overrides
     reviewer.py      # AI advisory: score 1-10 + suggestions; Sonnet default / Opus deep / Haiku auto / Batch
     db.py            # SQLite schema + upserts (idempotent re-ingest, keyed on uuid/requestId)
     export.py        # CSV export of session/prompt/score summaries
     api.py           # FastAPI routes
     config.py        # data path, plan tier, caps, pricing, API key (settings)
+    requirements.txt # pinned Python deps
   frontend/          # React + Vite + Recharts (dashboard, sessions, window view, prompt detail, settings)
+    vite.config.ts   # proxy /api → http://localhost:8000 (avoids CORS)
   PLAN.md            # this file — the orchestration source of truth
-  pricing.json
+  pricing.json       # editable per-model rate table (dollars per 1M tokens)
+  .env.example       # template for user's .env (never commit .env)
   advisor.db         # generated, gitignored
+```
+
+### `pricing.json` canonical structure
+```json
+{
+  "version": "2026-06",
+  "models": {
+    "claude-opus-4-8":   { "input": 5.00, "output": 25.00, "cache_write_5m": 6.25,  "cache_write_1h": 10.00, "cache_read": 0.50 },
+    "claude-sonnet-4-6": { "input": 3.00, "output": 15.00, "cache_write_5m": 3.75,  "cache_write_1h":  6.00, "cache_read": 0.30 },
+    "claude-haiku-4-5":  { "input": 1.00, "output":  5.00, "cache_write_5m": 1.25,  "cache_write_1h":  2.00, "cache_read": 0.10 },
+    "claude-fable-5":    { "input": 10.00,"output": 50.00, "cache_write_5m": 12.50, "cache_write_1h": 20.00, "cache_read": 1.00 }
+  }
+}
+```
+Unknown model IDs (not in this table) must be surfaced in the UI with an **orange warning badge** and computed at $0 — never silently zeroed without visual indication.
+
+### SQLite schema sketch (for `db.py`)
+```sql
+-- one row per assistant turn parsed from JSONL
+CREATE TABLE events (
+  uuid TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  request_id TEXT,
+  timestamp TEXT NOT NULL,          -- ISO-8601 UTC
+  model TEXT NOT NULL,
+  is_sidechain INTEGER DEFAULT 0,   -- 1 = subagent turn
+  parent_uuid TEXT,
+  input_tokens INTEGER DEFAULT 0,
+  output_tokens INTEGER DEFAULT 0,
+  cache_read_tokens INTEGER DEFAULT 0,
+  cache_write_5m_tokens INTEGER DEFAULT 0,
+  cache_write_1h_tokens INTEGER DEFAULT 0,
+  notional_cost_usd REAL,
+  cwd TEXT, git_branch TEXT, cc_version TEXT
+);
+
+-- grouped user-message + all assistant spans up to the next user message
+CREATE TABLE prompts (
+  id TEXT PRIMARY KEY,              -- deterministic hash: session_id + first_user_uuid
+  session_id TEXT NOT NULL,
+  window_id TEXT NOT NULL,
+  timestamp TEXT NOT NULL,
+  user_text TEXT,                   -- may be blank (tool-only turns)
+  total_input_tokens INTEGER,
+  total_output_tokens INTEGER,
+  total_cache_read_tokens INTEGER,
+  total_cache_write_tokens INTEGER,
+  notional_cost_usd REAL,
+  model TEXT,
+  has_subagents INTEGER DEFAULT 0
+);
+
+-- persisted AI advisory results (never re-run unless user explicitly refreshes)
+CREATE TABLE reviews (
+  prompt_id TEXT PRIMARY KEY,
+  model_used TEXT, score INTEGER, verdict TEXT,
+  cost_efficiency TEXT, issues TEXT,          -- JSON arrays as TEXT
+  rewrite_suggestions TEXT, claude_code_tips TEXT, syntax_hints TEXT,
+  reviewed_at TEXT, api_cost_usd REAL
+);
+
+-- computed 5-hour windows (rebuilt on each ingest)
+CREATE TABLE windows (
+  id TEXT PRIMARY KEY,             -- ISO timestamp of window start, URL-safe
+  start_time TEXT NOT NULL,
+  end_time TEXT,
+  total_input_tokens INTEGER,
+  total_output_tokens INTEGER,
+  total_cache_read_tokens INTEGER,
+  total_notional_cost_usd REAL
+);
+
+-- user-editable settings persisted between restarts
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+```
+
+### Environment / `.env.example`
+```
+CLAUDE_DATA_DIR=C:\Users\pstib\.claude   # auto-detected; override if needed
+ANTHROPIC_API_KEY=sk-ant-...             # required ONLY for AI review feature
+DATABASE_PATH=./advisor.db
+PLAN_TIER=default_claude_ai              # overrides auto-detect from ~/.claude.json
+```
+
+### Dev startup (document in README)
+```powershell
+# Backend
+cd backend
+python -m venv .venv && .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn api:app --reload --port 8000
+
+# Frontend (separate terminal)
+cd frontend
+npm install
+npm run dev    # http://localhost:5173  (proxies /api → :8000)
 ```
 
 ### Core API routes (draft)
@@ -246,6 +345,80 @@ spend, cache-hit ratio) to Claude with a fixed scoring rubric and **structured o
 Rubric should reward: clear scope, right model for the task, cache-friendly stable prefixes,
 avoiding redundant context re-sends, using subagents/`/clear` appropriately. Penalize: vague
 multi-intent prompts, expensive model for trivial work, context bloat, repeated large pastes.
+
+---
+
+## Plan gaps / recommendations (added 2026-06-21)
+
+These are open questions or missing details that must be resolved before or during implementation.
+Each is tagged with the phase where it matters most.
+
+### 1. Ingest trigger strategy (Phase 3 / Phase 5) — DECIDE BEFORE BUILD
+Three options:
+- **A — on-startup scan (recommended):** parse all JSONL on server start; show ingest progress
+  via a `/ingest/status` SSE or polling endpoint. Simple, no background process.
+- **B — on-demand "Refresh" button:** user triggers a re-ingest from the UI. Lowest complexity.
+- **C — filesystem watcher:** use `watchdog` (Python) to tail new events in near-real-time.
+  Adds complexity; useful if the user leaves the app open while Claude Code runs.
+
+**Recommendation:** ship A + B first (startup scan + manual refresh button). Add C in a later
+iteration if real-time visibility is wanted.
+
+### 2. SQLite async write safety (Phase 3) — must not be skipped
+FastAPI's `async` endpoints + SQLite's default write lock = runtime errors under concurrent
+requests. Use **`aiosqlite`** (async SQLite adapter) or call all DB writes in a thread pool
+executor (`asyncio.to_thread`). Add `check_same_thread=False` if using the sync driver.
+
+### 3. 5-hour window boundary algorithm (Phase 3) — needs explicit spec
+The rolling window opens at the first event **after a quiet period of ≥5 hours**. Edge cases:
+- Overnight gap (user sleeps) → new window opens on resume. ✅ Handled by the algorithm if
+  "gap ≥ 5h → new window" is the rule.
+- Sub-5h gap → same window continues. ✅
+- Single prompt after a long break → its own tiny window. ✅
+
+The implementer should write a unit test with synthetic timestamps crossing midnight to
+validate. See Verification section for the test fixture requirement.
+
+### 4. Prompt text + secrets exposure (Phase 2 — security-architect owns this)
+The `user_text` column in the `prompts` table and the drill-down UI will display raw prompt
+text, which may contain API keys, passwords, or PII the user accidentally pasted. Mitigations:
+- Add a **"Hide prompt text"** toggle on the prompt detail view (collapses the raw text).
+- Consider a regex-based auto-redaction pass for obvious secret patterns (`sk-ant-`, `ghp_`,
+  `Bearer `, `password=`) before storing in the DB or sending to the AI reviewer.
+- Warn in the README and Settings page that `advisor.db` contains full chat history.
+
+### 5. Reviewer structured output format (Phase 4)
+The `output_config.format` approach requires the Anthropic SDK v0.28+ and uses `tool_use` or
+`json_schema` format. Verify the installed SDK version supports this. Fallback: ask Claude to
+return JSON inside a code block and parse it. Prefer the native structured output path.
+
+The rubric system prompt should be cached with `cache_control: {"type": "ephemeral"}` on the
+**system** block (static rubric text). The variable part (user prompt + token context) goes in
+the `user` block uncached. This maximizes cache savings across review calls.
+
+### 6. Unknown models in the UI (Phase 3 / Phase 6)
+When `pricing.py` encounters a model ID not in `pricing.json`, it must:
+1. Log a warning to `stderr`.
+2. Return `cost = 0.0` with a flag `{"unknown_model": true}`.
+3. The frontend renders the prompt row with an **orange badge** ("Unknown model — cost unknown")
+   and a link to the Settings page where the user can add the rate.
+
+### 7. Large first-ingest UX (Phase 5 / Phase 6)
+On a machine with 500+ JSONL files, startup ingest may take 5–30 seconds. The frontend should
+show a loading state (`/ingest/status` poll or WebSocket) and display a progress counter
+("Parsed 312 / 500 files") rather than a blank dashboard. A `GET /ingest/status` route
+returning `{state, files_done, files_total, events_indexed}` covers this.
+
+### 8. Vite → FastAPI proxy (Phase 6)
+Add to `frontend/vite.config.ts`:
+```ts
+server: {
+  proxy: {
+    '/api': { target: 'http://localhost:8000', changeOrigin: true }
+  }
+}
+```
+All frontend fetch calls should use `/api/...` paths — never hardcode the port.
 
 ---
 
@@ -299,3 +472,171 @@ multi-intent prompts, expensive model for trivial work, context bloat, repeated 
   prompt, see token breakdown + graphs + an AI score 1–10 with suggestions.
 - **Cross-check (optional):** compare app's total tokens for a date range against `ccusage` and/or
   the Admin Usage API to validate accuracy.
+
+---
+
+## README draft (seed for `readme-specialist` — Phase 8)
+
+> The README specialist should use this as a starting scaffold. Expand prose, add a real
+> screenshot, and replace placeholder badges with generated shields.io badges once the stack
+> is locked. This draft is intentionally complete so Phase 8 can be a polish pass, not a
+> blank-page write.
+
+```markdown
+# ClaudeTokenAdvisor
+
+> A local web dashboard that turns your Claude Code transcript files into clear, actionable
+> token-usage insights — so you can see exactly where your credits go and how to prompt smarter.
+
+![Python](https://img.shields.io/badge/Python-3.11+-blue)
+![React](https://img.shields.io/badge/React-18-61DAFB)
+![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+<!-- Screenshot placeholder: replace with actual app screenshot once built -->
+<!-- ![Dashboard screenshot](docs/screenshot.png) -->
+
+---
+
+## What it does
+
+ClaudeTokenAdvisor reads the JSONL session transcripts that Claude Code writes locally to
+`~/.claude/projects/` and gives you:
+
+- **Usage windows** — your rolling 5-hour Claude Code sessions, newest first, with token
+  totals and notional API-equivalent cost
+- **Prompt drill-down** — exact input / output / cache-read / cache-write token breakdown
+  per prompt, including subagent usage rolled up into the parent
+- **AI advisory scores** — on-demand: Claude reads your prompt and returns a score 1–10
+  plus concrete rewrite suggestions, model-choice tips, and cache-efficiency advice
+- **Accounts & usage parity** — mirrors the VSCode "Accounts and usage" panel: active
+  window burn-down, weekly per-model totals, reset countdowns
+- **CSV export** — download session or prompt summaries for your own analysis
+
+> **Privacy note:** everything runs locally. The only network call is the optional AI
+> review (sent to Anthropic, same trust level as Claude Code itself). `advisor.db` is
+> gitignored and stays on your machine.
+
+---
+
+## Prerequisites
+
+| Tool | Version |
+|------|---------|
+| Python | 3.11+ |
+| Node.js | 18+ |
+| Claude Code | any (provides the transcript files) |
+| Anthropic API key | optional — only needed for AI review |
+
+---
+
+## Quick start
+
+```powershell
+# 1. Clone and enter the repo
+git clone https://github.com/YOUR_USERNAME/claudetokenadvisor
+cd claudetokenadvisor
+
+# 2. Configure (copy the example and fill in your API key if you want AI review)
+Copy-Item .env.example .env
+
+# 3. Backend
+cd backend
+python -m venv .venv && .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn api:app --reload --port 8000
+
+# 4. Frontend (new terminal)
+cd frontend
+npm install
+npm run dev
+```
+
+Open **http://localhost:5173** — the app auto-ingests your transcript files on first load.
+
+---
+
+## Configuration
+
+Edit `.env` (never commit this file):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CLAUDE_DATA_DIR` | `~/.claude` | Where Claude Code writes transcripts |
+| `ANTHROPIC_API_KEY` | *(none)* | Needed for AI review; leave blank to disable |
+| `DATABASE_PATH` | `./advisor.db` | SQLite file path |
+| `PLAN_TIER` | auto-detected | Override tier: `pro`, `max_5x`, `default_claude_ai` |
+
+Plan usage limits are estimated from your tier. Open **Settings → Plan limits** to adjust the
+caps if the auto-detected values are wrong.
+
+---
+
+## Architecture
+
+```
+transcript JSONL files   →   parser.py   →   SQLite (advisor.db)
+                                                     ↓
+                                              FastAPI (port 8000)
+                                                     ↓
+                                           React + Vite (port 5173)
+                                               Recharts graphs
+
+Optional: AI review → Anthropic API (claude-sonnet-4-6 default)
+```
+
+**Backend modules:**
+
+| File | Role |
+|------|------|
+| `parser.py` | Walks `~/.claude/projects/**/*.jsonl`, emits typed event objects |
+| `sessions.py` | Groups events into prompts, CC sessions, 5-hour windows |
+| `pricing.py` | Computes notional cost from `pricing.json` rate table |
+| `limits.py` | Detects plan tier; holds cap defaults; respects user overrides |
+| `reviewer.py` | Sends prompt + token context to Claude; parses structured score |
+| `db.py` | SQLite schema, idempotent upserts keyed on event `uuid` |
+| `api.py` | FastAPI routes (see PLAN.md for full route list) |
+| `export.py` | CSV export |
+| `config.py` | Reads `.env` + DB settings; single config object for all modules |
+
+---
+
+## Pricing & cost notes
+
+Dollar figures shown are **notional** — they represent what the equivalent API usage would
+cost, not what you're billed (you're on a subscription). They're useful for spotting
+waste: a $0.80 prompt that could have been $0.04 with a better model choice is real signal.
+
+Rates are in `pricing.json` and can be edited. Unknown models are flagged with an orange
+badge rather than silently zeroed.
+
+---
+
+## AI review cost
+
+Each AI review is a real API call against your **pay-as-you-go API key** (not your
+subscription). Estimated costs per review:
+
+| Model | Est. cost/review |
+|-------|-----------------|
+| `claude-sonnet-4-6` (default) | ~$0.01–0.02 |
+| `claude-opus-4-8` (deep review) | ~$0.02–0.05 |
+| `claude-haiku-4-5` (auto-score) | ~$0.001 |
+| Batch API (history bulk) | 50% off the above |
+
+Reviews are cached in `advisor.db` — Claude is not called again unless you click "Refresh".
+
+---
+
+## Known limitations
+
+- **Plan caps are estimates.** Anthropic does not publish exact per-tier numeric limits.
+  The app ships best-known defaults; edit them in Settings if yours differ.
+- **No live sync.** The transcript files are only re-read on startup or when you click
+  "Refresh". Active Claude Code sessions won't appear until the next refresh.
+- **AI review requires a separate funded API key.** Your Pro/Max subscription does not
+  cover programmatic API calls.
+- **Windows are reconstructed locally.** The reset countdown may differ slightly from
+  the VSCode extension, which uses server-side data.
+```
+
