@@ -558,12 +558,15 @@ def rule_session_risk(
     peak_context_tokens: Optional[int] = None,
     max_subagent_fanout: Optional[int] = None,
     weekly_pct: Optional[float] = None,
+    repeated_errors: Optional[int] = None,
+    cost_since_last_change: Optional[float] = None,
 ) -> Optional[Recommendation]:
     """
     C2 — Emit an advisor recommendation when session risk is Medium or above.
 
     Returns None for Low risk (score < 25).
     Uses risk.compute_session_risk() for the weighted score.
+    PR17 adds repeated_errors (20) and cost_since_last_change (15) factors.
     Distinct from AI prompt_score.
     """
     from .risk import compute_session_risk  # noqa: PLC0415
@@ -573,6 +576,8 @@ def rule_session_risk(
         peak_context_tokens=peak_context_tokens,
         max_subagent_fanout=max_subagent_fanout,
         weekly_pct=weekly_pct,
+        repeated_errors=repeated_errors,
+        cost_since_last_change=cost_since_last_change,
     )
     level = result["level"]
 

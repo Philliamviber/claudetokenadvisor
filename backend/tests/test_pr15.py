@@ -16,7 +16,6 @@ from backend.agents import (
     get_agent_ranking,
     get_agent_ranking_aggregate,
     _agent_label,
-    _ROI_DEFERRED_NOTE,
 )
 from backend.model_rec import (
     TASK_MODEL_RECOMMENDATIONS,
@@ -58,6 +57,15 @@ CREATE TABLE IF NOT EXISTS task_type_overrides (
     session_id  TEXT PRIMARY KEY,
     task_type   TEXT NOT NULL,
     updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_uuid    TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    tool_use_id   TEXT NOT NULL UNIQUE,
+    artifact_type TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    timestamp     TEXT NOT NULL
 );
 """
 
@@ -151,8 +159,8 @@ class TestGetAgentRanking:
         assert row["rank"] == 1
         assert row["session_id"] == "sub1"
         assert row["total_cost"] == pytest.approx(2.0, abs=1e-6)
-        assert row["roi"] is None
-        assert _ROI_DEFERRED_NOTE in row["roi_note"]
+        assert row["roi"] == 0.0  # cost > 0 but no file changes → 0
+        assert "no file changes" in row["roi_note"]
         assert row["label"] == "Agent 1"
 
     def test_multiple_agents_sorted_cost_desc(self):
@@ -215,9 +223,9 @@ class TestGetAgentRanking:
         conn.commit()
         for row in get_agent_ranking(conn, days=7):
             assert "roi" in row
-            assert row["roi"] is None
+            assert row["roi"] == 0.0  # no file changes → roi=0
             assert "roi_note" in row
-            assert "cost only" in row["roi_note"]
+            assert "no file changes" in row["roi_note"]
 
 
 class TestGetAgentRankingAggregate:

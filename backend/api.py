@@ -1044,9 +1044,8 @@ def get_session_risk(
     C2 — Session risk score: 0–100 weighted score with Low/Medium/High/Critical label.
 
     Available factors: context tokens (weight 30), subagent fan-out (25),
-    weekly usage % (10).
-    Deferred to PR17: repeated errors (20), cost-since-last-change (15).
-    partial_signals=True until all five factors are active.
+    weekly usage % (10), repeated errors (20), cost-since-last-change (15).
+    partial_signals=False when all five factors are supplied (PR17).
     Distinct from AI prompt_score (returned by /prompts/{uuid}/review).
 
     When emit_recommendation=true (default): persists a feed recommendation when
@@ -1054,6 +1053,7 @@ def get_session_risk(
     """
     from .risk import compute_session_risk  # noqa: PLC0415
     from .advisor import rule_session_risk, save_recommendation  # noqa: PLC0415
+    from .runaway import get_runaway_evidence  # noqa: PLC0415
 
     conn = get_conn()
     try:
@@ -1088,11 +1088,18 @@ def get_session_risk(
         # Worst weekly usage % across all models (None when caps unknown)
         weekly_pct = _compute_worst_weekly_pct(conn)
 
+        # PR17: repeated errors + cost-since-last-change from runaway evidence
+        runaway_ev = get_runaway_evidence(conn, session_id)
+        repeated_errors = runaway_ev["distinct_error_sigs"]
+        cost_since_last_change = runaway_ev["cost_since_last_change"]
+
         risk = compute_session_risk(
             session_id=session_id,
             peak_context_tokens=peak_context,
             max_subagent_fanout=max_fanout,
             weekly_pct=weekly_pct,
+            repeated_errors=repeated_errors,
+            cost_since_last_change=cost_since_last_change,
         )
 
         if emit_recommendation:
@@ -1101,12 +1108,82 @@ def get_session_risk(
                 peak_context_tokens=peak_context,
                 max_subagent_fanout=max_fanout,
                 weekly_pct=weekly_pct,
+                repeated_errors=repeated_errors,
+                cost_since_last_change=cost_since_last_change,
             )
             if rec:
                 save_recommendation(conn, rec)
                 conn.commit()
 
         return risk
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Runaway / wasted-loop detection (C8, CTA-024, PR17)
+# ---------------------------------------------------------------------------
+
+@app.get("/sessions/{session_id}/runaway")
+def get_session_runaway(
+    session_id: str,
+    emit_recommendation: bool = Query(True),
+):
+    """
+    C8 — Runaway/wasted-loop detection for a session.
+
+    Rules (evaluated in priority order):
+      1. distinct_error_sigs ≥ 3 AND no file changes → critical stop
+      2. cost_since_last_change ≥ $2 AND events_since_last_change ≥ 20 → warning
+
+    Evidence returned includes: error_count, distinct_error_sigs,
+    last_file_change_ts, cost_since_last_change, events_since_last_change,
+    total_session_cost, distinct_files_changed, cost_per_file_changed.
+
+    When emit_recommendation=true (default): persists a critical/warning
+    recommendation to the feed when runaway is detected.
+    """
+    from .runaway import detect_runaway  # noqa: PLC0415
+    from .advisor import save_recommendation  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        session_row = conn.execute(
+            "SELECT session_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if session_row is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        result = detect_runaway(conn, session_id)
+
+        if emit_recommendation and result["is_runaway"]:
+            import json as _json  # noqa: PLC0415
+            rec = {
+                "session_id": session_id,
+                "severity": result["severity"],
+                "type": f"runaway_{result['rule_triggered']}",
+                "message": result["recommendation"],
+                "reason": (
+                    f"Rule '{result['rule_triggered']}' triggered. "
+                    f"Evidence: {result['evidence']['distinct_error_sigs']} distinct errors, "
+                    f"{result['evidence']['distinct_files_changed']} files changed, "
+                    f"${result['evidence']['cost_since_last_change']:.4f} spent since last change."
+                ),
+                "evidence": _json.dumps(result["evidence"]),
+                "suggested_action": (
+                    "Save a handoff note and run /clear to start a fresh session."
+                    if result["stop_recommended"]
+                    else "Review what the session is doing; run /compact or /clear if stuck."
+                ),
+                "estimated_benefit": (
+                    "Stop runaway spending; avoid wasted compute in error loops."
+                ),
+            }
+            save_recommendation(conn, rec)  # type: ignore[arg-type]
+            conn.commit()
+
+        return result
     finally:
         conn.close()
 
@@ -1538,7 +1615,7 @@ def get_agents_ranking(days: int = Query(7, ge=1, le=365)):
             "days":      days,
             "note": (
                 "Ranks subagent (sidechain) sessions by notional cost. "
-                "ROI output column deferred to PR17 once output artifacts are tracked. "
+                "ROI = files changed / notional cost (higher is better). "
                 "Notional cost — estimate only."
             ),
         }
