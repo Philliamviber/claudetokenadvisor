@@ -750,6 +750,126 @@ def acknowledge_feed_item(rec_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Weekly Burn Forecast (C1, PR10)
+# ---------------------------------------------------------------------------
+
+@app.get("/forecast/weekly")
+def get_weekly_forecast(emit_recommendations: bool = Query(True)):
+    """
+    C1 — Weekly burn forecast: projected weekly % at current pace.
+
+    Returns:
+    - by_model: per-model weekly tokens, cap, current %, projected %, and
+      time-to-50/80/90/100% thresholds.
+    - aggregate: total weekly tokens, rate, and projected total.
+    - severity / advice: plain-English safe-to-continue recommendation.
+    - reset_at / hours_to_reset: countdown to next weekly cap reset (Monday 00:00 UTC).
+
+    When caps are unknown (tier unrecognised), percentage fields are null and
+    only absolute totals + reset countdown are returned (no fake %).
+
+    emit_recommendations=true (default): fires an advisor recommendation to the
+    feed if projected_pct ≥ 80%; acknowledges or skips if already active.
+    """
+    from .forecast import compute_weekly_forecast, next_weekly_reset_utc  # noqa: PLC0415
+    from .advisor import save_recommendation, get_feed  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        now = datetime.now(timezone.utc)
+        reset_dt = next_weekly_reset_utc(now)
+        hours_to_reset = (reset_dt - now).total_seconds() / 3600.0
+        reset_at = reset_dt.isoformat()
+
+        week_ago = (now - timedelta(days=7)).isoformat()
+        day_ago  = (now - timedelta(hours=24)).isoformat()
+
+        # Weekly tokens per model (last 7 days)
+        weekly_rows = conn.execute(
+            """
+            SELECT model,
+                   SUM(total_input_tokens + total_output_tokens +
+                       total_cache_read_tokens + total_cache_write_5m_tokens +
+                       total_cache_write_1h_tokens) AS total_tokens
+            FROM prompts
+            WHERE timestamp >= ? AND model IS NOT NULL
+            GROUP BY model
+            """,
+            (week_ago,),
+        ).fetchall()
+        weekly_tokens_by_model: dict[str, int] = {
+            r["model"]: (r["total_tokens"] or 0) for r in weekly_rows
+        }
+
+        # Rate: tokens per hour computed over last 24h per model
+        rate_rows = conn.execute(
+            """
+            SELECT model,
+                   SUM(total_input_tokens + total_output_tokens +
+                       total_cache_read_tokens + total_cache_write_5m_tokens +
+                       total_cache_write_1h_tokens) AS tokens_24h
+            FROM prompts
+            WHERE timestamp >= ? AND model IS NOT NULL
+            GROUP BY model
+            """,
+            (day_ago,),
+        ).fetchall()
+        rate_per_hour_by_model: dict[str, float] = {
+            r["model"]: (r["tokens_24h"] or 0) / 24.0 for r in rate_rows
+        }
+        # Ensure every model with weekly data has a rate entry (0 if no activity today)
+        for m in weekly_tokens_by_model:
+            rate_per_hour_by_model.setdefault(m, 0.0)
+
+        caps = get_caps()
+        caps_known: bool = caps.get("known", False)
+        caps_by_model: dict[str, int] = caps.get("weekly_per_model", {}) if caps_known else {}
+
+        forecast = compute_weekly_forecast(
+            weekly_tokens_by_model=weekly_tokens_by_model,
+            rate_per_hour_by_model=rate_per_hour_by_model,
+            caps_by_model=caps_by_model,
+            caps_known=caps_known,
+            hours_to_reset=hours_to_reset,
+            reset_at=reset_at,
+            now=now,
+        )
+
+        # Emit feed recommendation when projected usage is concerning
+        if emit_recommendations and caps_known:
+            worst_pct = forecast.get("worst_projected_pct")
+            if worst_pct is not None and worst_pct >= 80:
+                severity = "critical" if worst_pct >= 95 else "warning"
+                rec = {
+                    "session_id": None,
+                    "severity": severity,
+                    "type": "weekly_burn_forecast",
+                    "message": forecast["advice"],
+                    "reason": (
+                        f"Projected weekly usage is {worst_pct:.0f}% of cap "
+                        f"at current burn rate of {forecast['aggregate']['rate_per_hour']:,.0f} tokens/h"
+                    ),
+                    "evidence": __import__("json").dumps({
+                        "worst_projected_pct": worst_pct,
+                        "hours_to_reset": round(hours_to_reset, 1),
+                        "reset_at": reset_at,
+                    }),
+                    "suggested_action": (
+                        "Stop non-essential automation until reset."
+                        if worst_pct >= 95
+                        else "Reduce subagents, run /compact, avoid long-context automation."
+                    ),
+                    "estimated_benefit": "Avoid hitting the weekly cap before reset",
+                }
+                save_recommendation(conn, rec)  # type: ignore[arg-type]
+                conn.commit()
+
+        return forecast
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: Admin / data minimization
 # ---------------------------------------------------------------------------
 
