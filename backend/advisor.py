@@ -235,3 +235,298 @@ def acknowledge_recommendation(conn: sqlite3.Connection, rec_id: int) -> bool:
         (rec_id,),
     )
     return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# C3 — Context Bloat Tracker
+# ---------------------------------------------------------------------------
+
+CONTEXT_BANDS: list[int] = [50_000, 100_000, 150_000, 180_000]
+
+
+def compute_context_series(events: list[dict]) -> dict:
+    """
+    Compute context-size-over-time series from a list of event dicts.
+
+    Each dict should have keys: timestamp (str), context_tokens_estimate (int|None),
+    notional_cost (float|None).  Events without a context_tokens_estimate are skipped.
+
+    Returns:
+        {
+            "series": [{"timestamp": str, "context_tokens": int, "notional_cost": float|None}],
+            "band_crossings": {50000: str|None, 100000: ..., 150000: ..., 180000: ...},
+            "cost_growth_ratio": float|None,
+            "peak_context_tokens": int|None,
+            "current_context_tokens": int|None,
+        }
+    Note: context_tokens_estimate is an estimate (input + cache tokens); true context
+    includes system prompt and tools which are not visible in JSONL transcripts.
+    """
+    valid = sorted(
+        [e for e in events if e.get("context_tokens_estimate") is not None],
+        key=lambda e: e.get("timestamp") or "",
+    )
+
+    series = [
+        {
+            "timestamp": e["timestamp"],
+            "context_tokens": e["context_tokens_estimate"],
+            "notional_cost": e.get("notional_cost"),
+        }
+        for e in valid
+    ]
+
+    # First timestamp where context_tokens >= each band
+    band_crossings: dict[int, Optional[str]] = {}
+    for band in CONTEXT_BANDS:
+        band_crossings[band] = next(
+            (pt["timestamp"] for pt in series if pt["context_tokens"] >= band),
+            None,
+        )
+
+    # Cost-growth ratio: compare first-half mean vs last-half mean of non-None costs.
+    # Requires ≥2 data points with non-zero first half mean.
+    cost_growth_ratio: Optional[float] = None
+    cost_series = [pt["notional_cost"] for pt in series if pt.get("notional_cost") is not None]
+    n = len(cost_series)
+    if n >= 2:
+        mid = n // 2
+        first_mean = sum(cost_series[:mid]) / mid
+        last_mean = sum(cost_series[n - mid:]) / mid
+        if first_mean > 0:
+            cost_growth_ratio = round(last_mean / first_mean, 2)
+
+    peak = max((pt["context_tokens"] for pt in series), default=None)
+    current = series[-1]["context_tokens"] if series else None
+
+    return {
+        "series": series,
+        "band_crossings": band_crossings,
+        "cost_growth_ratio": cost_growth_ratio,
+        "peak_context_tokens": peak,
+        "current_context_tokens": current,
+    }
+
+
+# ---------------------------------------------------------------------------
+# C4 — Compact / Clear / Split verdict engine
+# ---------------------------------------------------------------------------
+
+_BRANCH_TYPE_MAP: dict[str, str] = {
+    "fix": "debugging",
+    "bug": "debugging",
+    "bugfix": "debugging",
+    "hotfix": "debugging",
+    "feat": "implementation",
+    "feature": "implementation",
+    "add": "implementation",
+    "impl": "implementation",
+    "refactor": "implementation",
+    "perf": "implementation",
+    "docs": "documentation",
+    "doc": "documentation",
+    "test": "testing",
+    "tests": "testing",
+    "chore": "automation",
+    "ci": "automation",
+    "release": "release",
+    "sec": "security_review",
+    "security": "security_review",
+}
+
+_HIGH_CONTEXT_FOR_CLEAR = 100_000  # threshold for "high context" in the clear/change rule
+
+
+def _infer_task_type(branch: str) -> str:
+    """Map a git branch name to a task type using the prefix heuristic."""
+    if not branch:
+        return "unknown"
+    prefix = branch.split("/")[0].lower()
+    return _BRANCH_TYPE_MAP.get(prefix, "unknown")
+
+
+def rule_compact(
+    peak_context_tokens: int,
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """Emit Compact verdict if 150k ≤ peak < 180k (task assumed active)."""
+    if 150_000 <= peak_context_tokens < 180_000:
+        return Recommendation(
+            session_id=session_id,
+            severity="warning",
+            type="compact_recommended",
+            message=(
+                f"Compact recommended: context is {peak_context_tokens:,} tokens (≥150k)"
+            ),
+            reason="Long context grows cost per prompt and risks degraded model quality",
+            evidence=json.dumps(
+                {"peak_context_tokens": peak_context_tokens, "threshold": 150_000}
+            ),
+            suggested_action=(
+                "Run /compact to compress context while preserving key history"
+            ),
+            estimated_benefit="Reduce per-prompt cost; restore model focus",
+        )
+    return None
+
+
+def rule_clear_too_large(
+    peak_context_tokens: int,
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """Emit Clear verdict if peak ≥ 180k (context too large even for compact)."""
+    if peak_context_tokens >= 180_000:
+        return Recommendation(
+            session_id=session_id,
+            severity="critical",
+            type="clear_recommended",
+            message=(
+                f"Clear recommended: context is {peak_context_tokens:,} tokens (≥180k)"
+            ),
+            reason=(
+                "Context exceeds 180k tokens — quality degrades and compact may not recover enough"
+            ),
+            evidence=json.dumps(
+                {"peak_context_tokens": peak_context_tokens, "threshold": 180_000}
+            ),
+            suggested_action=(
+                "Save a handoff note, then run /clear to start a fresh session; "
+                "or split this task into a new session"
+            ),
+            estimated_benefit=(
+                "Restore model quality and avoid very high per-prompt costs above 180k tokens"
+            ),
+        )
+    return None
+
+
+def rule_clear_on_context_change(
+    peak_context_tokens: int,
+    repo_names: list[str],
+    branches: list[str],
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """
+    Emit Clear verdict if repo or branch changed within a session under high context (≥100k).
+
+    Multiple distinct repo_names or branches indicates the user switched work context
+    without clearing, leaving stale context active.
+    """
+    if peak_context_tokens < _HIGH_CONTEXT_FOR_CLEAR:
+        return None
+
+    unique_repos = {r for r in repo_names if r}
+    unique_branches = {b for b in branches if b}
+    changed = len(unique_repos) > 1 or len(unique_branches) > 1
+    if not changed:
+        return None
+
+    parts = []
+    if len(unique_repos) > 1:
+        parts.append(f"repo changed ({', '.join(sorted(unique_repos))})")
+    if len(unique_branches) > 1:
+        parts.append(f"branch changed ({', '.join(sorted(unique_branches))})")
+
+    return Recommendation(
+        session_id=session_id,
+        severity="warning",
+        type="clear_on_context_change",
+        message="Clear recommended: work context changed while context is high",
+        reason="; ".join(parts),
+        evidence=json.dumps(
+            {
+                "peak_context_tokens": peak_context_tokens,
+                "repos": sorted(unique_repos),
+                "branches": sorted(unique_branches),
+            }
+        ),
+        suggested_action=(
+            "Save a handoff note, then run /clear to start fresh in the new context"
+        ),
+        estimated_benefit=(
+            "Avoid confusion from stale context when switching repos or branches"
+        ),
+    )
+
+
+def rule_split_on_task_types(
+    branches: list[str],
+    session_id: Optional[str] = None,
+    min_task_types: int = 3,
+) -> Optional[Recommendation]:
+    """
+    Emit Split verdict if the session spans ≥3 inferred task types.
+
+    Task types are inferred from branch prefixes (fix/, feat/, docs/, test/, …).
+    Branches that map to 'unknown' are excluded from the count so a single unclassified
+    branch doesn't block the rule.
+    """
+    task_types = {_infer_task_type(b) for b in branches if b}
+    task_types.discard("unknown")
+
+    if len(task_types) >= min_task_types:
+        return Recommendation(
+            session_id=session_id,
+            severity="info",
+            type="split_recommended",
+            message=(
+                f"Split recommended: session spans {len(task_types)} task types"
+            ),
+            reason=(
+                f"Mixed task types ({', '.join(sorted(task_types))}) in one session "
+                "inflate context and make history harder to follow"
+            ),
+            evidence=json.dumps(
+                {
+                    "task_types": sorted(task_types),
+                    "branches": sorted({b for b in branches if b}),
+                    "min_task_types": min_task_types,
+                }
+            ),
+            suggested_action=(
+                "Split into separate focused sessions — one per task type "
+                "(e.g. implementation, then testing, then docs)"
+            ),
+            estimated_benefit=(
+                "Leaner context per task; easier to compact, resume, and review"
+            ),
+        )
+    return None
+
+
+def compute_compact_clear_split_verdict(
+    peak_context_tokens: int,
+    repo_names: list[str],
+    branches: list[str],
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """
+    Return the highest-priority compact/clear/split verdict for a session.
+
+    Priority (highest first):
+      1. clear_too_large  — context ≥ 180k
+      2. compact          — context 150k–179k
+      3. clear_on_change  — context ≥ 100k AND repo/branch changed
+      4. split            — session spans ≥ 3 task types
+
+    Returns None when no rule fires (i.e. "Continue" is the implicit verdict).
+    """
+    rec = rule_clear_too_large(peak_context_tokens, session_id=session_id)
+    if rec:
+        return rec
+
+    rec = rule_compact(peak_context_tokens, session_id=session_id)
+    if rec:
+        return rec
+
+    rec = rule_clear_on_context_change(
+        peak_context_tokens, repo_names, branches, session_id=session_id
+    )
+    if rec:
+        return rec
+
+    rec = rule_split_on_task_types(branches, session_id=session_id)
+    if rec:
+        return rec
+
+    return None

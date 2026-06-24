@@ -564,6 +564,138 @@ def trigger_force_reparse():
 
 
 # ---------------------------------------------------------------------------
+# Routes: Advisor — Context Bloat (C3) + Compact/Clear/Split verdict (C4)
+# ---------------------------------------------------------------------------
+
+@app.get("/sessions/{session_id}/context-series")
+def get_context_series(session_id: str):
+    """
+    C3 — Context Bloat Tracker: context-size-over-time for a session.
+
+    Returns per-turn series, first-crossing timestamps for the 50k/100k/150k/180k
+    bands, and a cost-growth ratio (last-half mean / first-half mean).
+    All values are estimates — true context includes system prompt and tools
+    not visible in JSONL transcripts.
+    """
+    from .advisor import compute_context_series  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT timestamp, context_tokens_estimate, notional_cost
+            FROM events
+            WHERE session_id = ?
+              AND event_type = 'assistant'
+            ORDER BY timestamp ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Session not found or has no assistant events")
+
+        events = [dict(r) for r in rows]
+        result = compute_context_series(events)
+        return {
+            **result,
+            "session_id": session_id,
+            "note": (
+                "context_tokens_estimate is an estimate (input + cache tokens); "
+                "true context also includes system prompt and tool definitions."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/sessions/{session_id}/evaluate")
+def evaluate_session_advisor(session_id: str):
+    """
+    C4 — Compact/Clear/Split engine: evaluate all advisor rules for a session
+    and persist any triggered recommendations to the feed.
+
+    Returns the primary verdict type ('clear_too_large', 'compact_recommended',
+    'clear_on_context_change', 'split_recommended', or 'continue') plus the ids
+    of any saved recommendation rows.
+    """
+    from .advisor import (  # noqa: PLC0415
+        compute_context_series,
+        compute_compact_clear_split_verdict,
+        evaluate_session,
+        save_recommendation,
+    )
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT timestamp, context_tokens_estimate, notional_cost, repo_name, git_branch
+            FROM events
+            WHERE session_id = ?
+              AND event_type = 'assistant'
+            ORDER BY timestamp ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Session not found or has no assistant events")
+
+        events = [dict(r) for r in rows]
+
+        # Context series → peak
+        series_data = compute_context_series(events)
+        peak_context = series_data["peak_context_tokens"] or 0
+
+        repo_names = [e["repo_name"] for e in events if e.get("repo_name")]
+        branches = [e["git_branch"] for e in events if e.get("git_branch")]
+
+        # Session-level cost (all event types)
+        cost_row = conn.execute(
+            "SELECT COALESCE(SUM(notional_cost), 0.0) AS total FROM events WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        session_cost = cost_row["total"] if cost_row else 0.0
+
+        # Max subagent fan-out from prompts table
+        fanout_row = conn.execute(
+            "SELECT COALESCE(MAX(subagent_fanout), 0) AS max_fanout FROM prompts WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        max_fanout = fanout_row["max_fanout"] if fanout_row else 0
+
+        saved_ids: list[int] = []
+
+        # C4: primary compact/clear/split verdict (highest-priority rule wins)
+        verdict_rec = compute_compact_clear_split_verdict(
+            peak_context_tokens=peak_context,
+            repo_names=repo_names,
+            branches=branches,
+            session_id=session_id,
+        )
+        if verdict_rec:
+            saved_ids.append(save_recommendation(conn, verdict_rec))
+
+        # Existing rules: context threshold + cost + fan-out (PR7 rules)
+        for rec in evaluate_session(
+            session_id=session_id,
+            peak_context_tokens=peak_context,
+            session_cost=session_cost,
+            max_subagent_fanout=max_fanout,
+        ):
+            saved_ids.append(save_recommendation(conn, rec))
+
+        conn.commit()
+
+        return {
+            "session_id": session_id,
+            "peak_context_tokens": peak_context,
+            "verdict": verdict_rec["type"] if verdict_rec else "continue",
+            "recommendations_saved": len(saved_ids),
+            "recommendation_ids": saved_ids,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: Admin / data minimization
 # ---------------------------------------------------------------------------
 
