@@ -1513,6 +1513,77 @@ def delete_session_task_type(session_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Agent ROI ranking (C6 cost side, CTA-021, PR15)
+# ---------------------------------------------------------------------------
+
+@app.get("/agents/ranking")
+def get_agents_ranking(days: int = Query(7, ge=1, le=365)):
+    """
+    C6 (cost side) — Rank subagent sessions by notional cost (descending).
+
+    Each row: rank, session_id, label, total_cost, total_tokens,
+    input_tokens, output_tokens, turn_count.
+    roi=null and roi_note explain that output-side ROI is deferred to PR17.
+
+    All notional cost values are estimates.
+    """
+    from .agents import get_agent_ranking, get_agent_ranking_aggregate  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        ranking = get_agent_ranking(conn, days=days)
+        aggregate = get_agent_ranking_aggregate(conn, days=days)
+        return {
+            "ranking":   ranking,
+            "aggregate": aggregate,
+            "days":      days,
+            "note": (
+                "Ranks subagent (sidechain) sessions by notional cost. "
+                "ROI output column deferred to PR17 once output artifacts are tracked. "
+                "Notional cost — estimate only."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Model recommendations by task type (C9, CTA-022, PR15)
+# ---------------------------------------------------------------------------
+
+@app.get("/model-recommendations/by-task")
+def get_model_recommendations(days: int = Query(7, ge=1, le=365)):
+    """
+    C9 — Recommended-vs-actual model by task type, with mismatch flag.
+
+    Conservative recommendation: cheapest model adequate for the task type.
+    has_mismatch=true when a costlier model was used for the majority of sessions.
+    advice is a plain-English suggestion when a mismatch is detected.
+
+    Advisory only — ClaudeTokenAdvisor cannot enforce model choice.
+    All notional cost values are estimates.
+    """
+    from .model_rec import (  # noqa: PLC0415
+        get_model_recommendations_by_task,
+        get_model_recommendations_aggregate,
+        TASK_MODEL_RECOMMENDATIONS,
+        ADVISORY_NOTE,
+    )
+    conn = get_conn()
+    try:
+        by_task = get_model_recommendations_by_task(conn, days=days)
+        aggregate = get_model_recommendations_aggregate(conn, days=days)
+        return {
+            "by_task":              by_task,
+            "aggregate":            aggregate,
+            "recommendation_table": TASK_MODEL_RECOMMENDATIONS,
+            "days":                 days,
+            "note":                 ADVISORY_NOTE,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 
