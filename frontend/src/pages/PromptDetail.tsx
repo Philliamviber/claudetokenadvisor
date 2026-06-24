@@ -12,6 +12,7 @@ export default function PromptDetailPage() {
   const [reviewing, setReviewing] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [hideText, setHideText] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = () => {
@@ -53,12 +54,32 @@ export default function PromptDetailPage() {
   const previewLen = 800;
   const showToggle = text.length > previewLen;
   const displayText = expanded ? text : text.slice(0, previewLen);
+  const modelUnknown = !cost_breakdown.model_known && !!prompt.model;
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-6">
-      <h1 className="text-2xl font-bold mb-2" style={{ color: 'var(--text)' }}>Prompt Detail</h1>
+      <div className="flex items-center justify-between mb-2 gap-3 flex-wrap">
+        <h1 className="text-2xl font-bold" style={{ color: 'var(--text)' }}>Prompt Detail</h1>
+        <button
+          onClick={() => setHideText(h => !h)}
+          className="px-3 py-1.5 rounded border text-sm"
+          style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+          title="Toggle prompt text visibility (privacy)"
+        >
+          {hideText ? 'Show text' : 'Hide text'}
+        </button>
+      </div>
       <p className="text-sm mb-6" style={{ color: 'var(--text-muted)' }}>
         {fmtDate(prompt.timestamp)} · {prompt.model ?? 'unknown model'}
+        {modelUnknown && (
+          <span
+            className="ml-2 px-1.5 py-0.5 rounded text-xs font-semibold"
+            style={{ background: '#fef3c7', color: '#92400e' }}
+            title="Model not in pricing table — cost unavailable"
+          >
+            unknown model
+          </span>
+        )}
       </p>
 
       {/* Fan-out panel — full width, only shown when subagents present */}
@@ -73,17 +94,25 @@ export default function PromptDetailPage() {
         <div className="space-y-5">
           {/* Prompt text */}
           <Card title="Prompt Text">
-            <pre className="text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--text)' }}>
-              {displayText || '(empty)'}
-            </pre>
-            {showToggle && (
-              <button
-                onClick={() => setExpanded(e => !e)}
-                className="mt-2 text-xs font-medium"
-                style={{ color: 'var(--accent)' }}
-              >
-                {expanded ? 'Collapse ↑' : `Show all (${text.length.toLocaleString()} chars) ↓`}
-              </button>
+            {hideText ? (
+              <p className="text-xs italic py-2" style={{ color: 'var(--text-muted)' }}>
+                Text hidden — click "Show text" to reveal.
+              </p>
+            ) : (
+              <>
+                <pre className="text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--text)' }}>
+                  {displayText || '(empty)'}
+                </pre>
+                {showToggle && (
+                  <button
+                    onClick={() => setExpanded(e => !e)}
+                    className="mt-2 text-xs font-medium"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {expanded ? 'Collapse ↑' : `Show all (${text.length.toLocaleString()} chars) ↓`}
+                  </button>
+                )}
+              </>
             )}
           </Card>
 

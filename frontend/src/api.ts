@@ -347,3 +347,26 @@ export interface AgentRankingResponse {
 
 export const getAgentsRanking = (days = 7) =>
   api.get<AgentRankingResponse>('/agents/ranking', { params: { days } }).then(r => r.data);
+
+// ── CSV export ─────────────────────────────────────────────────────────────
+
+export type ExportScope =
+  | 'windows'
+  | 'sessions'
+  | 'prompts'
+  | 'cost_by_repo'
+  | 'cost_by_branch'
+  | 'cost_by_task'
+  | 'recommendations'
+  | 'risk_history';
+
+export const getExportUrl = (
+  scope: ExportScope,
+  params?: { window_id?: string; session_id?: string; days?: number },
+): string => {
+  const p = new URLSearchParams({ scope });
+  if (params?.window_id) p.set('window_id', params.window_id);
+  if (params?.session_id) p.set('session_id', params.session_id);
+  if (params?.days != null) p.set('days', String(params.days));
+  return `http://localhost:8000/export.csv?${p.toString()}`;
+};

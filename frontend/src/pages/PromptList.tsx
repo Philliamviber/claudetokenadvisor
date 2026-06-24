@@ -4,11 +4,16 @@ import { getPrompts, getWindows } from '../api';
 import type { Prompt, Window5h } from '../api';
 import { fmtTokens, fmtCost, fmtDate, scoreBadgeClass } from '../utils';
 
+function isUnknownModel(p: Prompt): boolean {
+  return p.model !== null && p.notional_cost === null;
+}
+
 export default function PromptList() {
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [windows, setWindows] = useState<Window5h[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [hideText, setHideText] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -41,6 +46,14 @@ export default function PromptList() {
           Prompts ({prompts.length})
         </h1>
         <div className="flex items-center gap-2 ml-auto">
+          <button
+            onClick={() => setHideText(h => !h)}
+            className="px-3 py-1.5 rounded border text-sm"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+            title="Toggle prompt text visibility (privacy)"
+          >
+            {hideText ? 'Show text' : 'Hide text'}
+          </button>
           <select
             className="px-3 py-1.5 rounded border text-sm"
             style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text)' }}
@@ -103,7 +116,18 @@ export default function PromptList() {
                 onMouseLeave={e => (e.currentTarget.style.background = '')}
               >
                 <td className="px-4 py-3 text-xs whitespace-nowrap">{fmtDate(p.timestamp)}</td>
-                <td className="px-4 py-3 font-mono text-xs">{p.model ? p.model.replace('claude-', '') : '—'}</td>
+                <td className="px-4 py-3 font-mono text-xs">
+                  {p.model ? p.model.replace('claude-', '') : '—'}
+                  {isUnknownModel(p) && (
+                    <span
+                      className="ml-1.5 px-1.5 py-0.5 rounded text-xs font-semibold"
+                      style={{ background: '#fef3c7', color: '#92400e' }}
+                      title="Model not in pricing table — cost unavailable"
+                    >
+                      ?
+                    </span>
+                  )}
+                </td>
                 <td className="px-4 py-3">{fmtTokens(p.total_input_tokens)}</td>
                 <td className="px-4 py-3">{fmtTokens(p.total_output_tokens)}</td>
                 <td className="px-4 py-3">{fmtTokens(p.total_cache_read_tokens)}</td>
@@ -118,7 +142,7 @@ export default function PromptList() {
                   )}
                 </td>
                 <td className="px-4 py-3 max-w-64 truncate text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {p.user_text ?? '(no text)'}
+                  {hideText ? <span className="italic opacity-50">hidden</span> : (p.user_text ?? '(no text)')}
                 </td>
               </tr>
             ))}

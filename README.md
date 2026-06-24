@@ -31,7 +31,9 @@ to `~/.claude/projects/` and gives you:
   results are stored in SQLite so they don't re-run on every load
 - **Stats** — line chart (tokens over time), bar chart (top-20 most expensive
   prompts), and donut chart (input / output / cache-read / cache-write split)
-- **CSV export** — download windows, sessions, or prompts data
+- **CSV export** — download windows, sessions, prompts, cost aggregates, recommendations, or risk history
+- **Advisor** — deterministic recommendation feed: context bloat, runaway detection, weekly burn forecast, budget rules
+- **Cost aggregates** — cost ranked by repo / git branch / task type (last N days)
 
 > **Cost figures are notional.** If you are on a Pro or Max subscription you are
 > not billed per token. The dollar amounts shown are what the equivalent usage
@@ -177,7 +179,15 @@ permanent config.
 | `backend/limits.py` | Auto-detects plan tier from `~/.claude.json`; ships a caps table for known tiers; gracefully degrades when tier is unrecognized |
 | `backend/reviewer.py` | Sends prompt text + token context to Claude via the Anthropic SDK; parses a structured JSON score; caches the static rubric with `cache_control: ephemeral`; stores results in SQLite |
 | `backend/db.py` | SQLite schema and idempotent upserts; all upserts keyed on event `uuid` so re-ingest never double-counts |
-| `backend/export.py` | CSV export for windows, sessions, and prompts |
+| `backend/export.py` | CSV export for all scopes: windows, sessions, prompts, cost aggregates, recommendations, risk history |
+| `backend/advisor.py` | Deterministic recommendation rules; recommendation feed persistence |
+| `backend/risk.py` | Session risk score 0–100 (five weighted factors) |
+| `backend/runaway.py` | Runaway / wasted-loop detection (error signatures + cost drift) |
+| `backend/forecast.py` | Weekly burn forecast with per-model caps and time-to-threshold |
+| `backend/classify.py` | Task-type classifier: branch prefix → prompt keywords → agent type |
+| `backend/budgets.py` | Budget rule evaluation against current spend |
+| `backend/model_rec.py` | Recommended vs actual model per task type |
+| `backend/agents.py` | Subagent ROI ranking |
 | `backend/api.py` | FastAPI routes and startup ingest trigger |
 | `backend/config.py` | Reads env vars; singleton `Settings` object; loads `pricing.json` |
 
@@ -187,9 +197,10 @@ permanent config.
 |-------|------|
 | `/` | Dashboard — active window card + weekly model table |
 | `/sessions` | Sessions — sortable table of all CC sessions |
-| `/prompts` | PromptList — filterable table of all prompts |
-| `/prompts/:id` | PromptDetail — prompt text, per-turn usage, cost breakdown, AI review |
+| `/prompts` | PromptList — filterable table of all prompts; hide-text toggle; amber badge for unknown models |
+| `/prompts/:id` | PromptDetail — prompt text, per-turn usage, cost breakdown, AI review; amber badge for unknown models |
 | `/stats` | Stats — line / bar / donut charts |
+| `/advisor` | Advisor — recommendation feed, export buttons, weekly forecast, cost charts |
 | `/settings` | SettingsPage — data dir, tier, caps, API key, pricing table |
 
 ---
@@ -209,7 +220,18 @@ The backend runs at `http://localhost:8000`. All routes return JSON unless noted
 | `GET` | `/usage/current` | Active window burn-down, reset countdown, weekly per-model totals |
 | `GET` | `/settings` | Current configuration (API key value is never returned) |
 | `PUT` | `/settings` | Update in-memory settings |
-| `GET` | `/export.csv` | CSV download; `?scope=windows\|sessions\|prompts`; optional filters |
+| `GET` | `/export.csv` | CSV download; `?scope=windows\|sessions\|prompts\|cost_by_repo\|cost_by_branch\|cost_by_task\|recommendations\|risk_history`; optional `days=` and filter params |
+| `GET` | `/recommendations/feed` | Advisor recommendation feed; optional `window_hours=`, `session_id=`, `include_acknowledged=` |
+| `POST` | `/recommendations/{id}/acknowledge` | Dismiss a recommendation from the feed |
+| `GET` | `/forecast/weekly` | Weekly burn forecast per model with projected % and time-to-cap thresholds |
+| `GET` | `/sessions/{id}/risk` | Session risk score 0–100 (context + fan-out + errors + cost drift) |
+| `GET` | `/sessions/{id}/runaway` | Runaway / wasted-loop detection |
+| `GET` | `/cost/by-repo` | Notional cost ranked by repo; `?days=7` |
+| `GET` | `/cost/by-branch` | Notional cost ranked by git branch; `?days=7` |
+| `GET` | `/cost/by-task` | Notional cost ranked by task type; `?days=7` |
+| `GET` | `/agents/ranking` | Subagent sessions ranked by cost; `?days=7` |
+| `GET` | `/model-recommendations/by-task` | Recommended vs actual model per task type |
+| `GET\|POST\|PUT\|DELETE` | `/budget-rules` | Budget rule CRUD and status evaluation |
 | `POST` | `/ingest` | Re-trigger a full parse + rebuild |
 | `GET` | `/health` | `{"status": "ok"}` |
 
@@ -283,6 +305,64 @@ limits. Edit them in **Settings** or set `PLAN_TIER` in `.env` to override.
 
 ---
 
+## Advisor — recommendation engine
+
+The Advisor runs **deterministic rules** against your local transcript data.
+No external AI service is called. All data stays on your machine.
+
+### Recommendation types
+
+| Type | Severity | Trigger |
+|------|----------|---------|
+| `context_too_large` | critical | Peak context ≥ 180 k tokens — run `/clear` |
+| `context_approaching_limit` | warning | Peak context ≥ 150 k tokens — run `/compact` |
+| `compact_recommended` | warning | Context ≥ 100 k + session cost rising |
+| `session_risk_score` | varies | Weighted risk score (0–100) reaches Medium (≥ 25) or above |
+| `weekly_burn_forecast` | warning/critical | Projected weekly usage ≥ 80 % of cap at current rate |
+| `runaway_error_loop` | critical | ≥ 3 distinct error signatures with no file changes |
+| `runaway_cost_drift` | warning | $2+ spent since last file change with ≥ 20 events |
+| `budget_exceeded` | warning | A configured budget rule cap is breached |
+
+### Session risk score
+
+The risk score combines five weighted factors (total = 100 pts):
+
+| Factor | Weight | Signals |
+|--------|--------|---------|
+| `context_tokens` | 30 | Peak context size |
+| `subagent_fanout` | 25 | Max concurrent subagents |
+| `repeated_errors` | 20 | Distinct error signatures |
+| `cost_since_last_change` | 15 | Cost accumulated with no file writes |
+| `weekly_usage_pct` | 10 | Worst weekly % across all models |
+
+Levels: **Low** (0–24), **Medium** (25–49), **High** (50–74), **Critical** (75–100).
+
+### Advisor caveats
+
+- **Advisory only.** The app cannot stop a live Claude Code session. Take the suggested action yourself.
+- **Notional cost only.** Pro/Max users pay a flat subscription — dollar figures are reference prices, not bills.
+- **Context tokens are estimates.** True context includes system prompt + tool definitions not visible in transcripts.
+- **Caps are approximate.** Anthropic does not publish exact per-tier token limits.
+- **Partial signals.** The risk score reaches its full range only when all five factors are available (PR17+ only).
+- **Unknown models.** If a model ID is missing from `pricing.json`, cost is `NULL` and an amber badge is shown.
+
+### CSV export scopes
+
+All scopes are available from the **Advisor** page or directly from the API:
+
+| Scope param | File | Contents |
+|-------------|------|---------|
+| `windows` | `windows.csv` | 5-hour usage window aggregates |
+| `sessions` | `sessions.csv` | Per-session token totals |
+| `prompts` | `prompts.csv` | Per-prompt token totals and review scores |
+| `cost_by_repo` | `cost_by_repo_7d.csv` | Cost ranked by repo (last N days) |
+| `cost_by_branch` | `cost_by_branch_7d.csv` | Cost ranked by git branch (last N days) |
+| `cost_by_task` | `cost_by_task_7d.csv` | Cost ranked by task type (last N days) |
+| `recommendations` | `recommendations.csv` | All advisor recommendations |
+| `risk_history` | `risk_history.csv` | Session risk score history |
+
+---
+
 ## Current state and known limitations
 
 **What works:**
@@ -305,8 +385,5 @@ limits. Edit them in **Settings** or set `PLAN_TIER` in `.env` to override.
   boundary logic have no automated test coverage.
 - **Plan caps are estimates.** Anthropic does not publish exact per-tier token
   limits. The shipped defaults are best-known approximations.
-- **Unknown model handling is backend-only.** The backend logs a warning and
-  stores `NULL` cost for unrecognized model IDs, but the frontend does not yet
-  show an orange warning badge on those rows (the prompt detail page does show
-  a warning in the cost breakdown panel).
+- **Unknown model rows show an amber badge.** Rows where the model ID is not in `pricing.json` display an amber `?` badge in the prompt list and a banner in the prompt detail cost breakdown. Cost is shown as `—` (not `$0.00`) so it is not mistaken for free. Update `pricing.json` to add new model IDs and rates.
 - **No LICENSE file.** This repository does not currently include a license.

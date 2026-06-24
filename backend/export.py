@@ -1,5 +1,5 @@
 """
-CSV export of windows / sessions / prompts.
+CSV export of windows / sessions / prompts and advisor scopes.
 """
 import csv
 import io
@@ -81,6 +81,84 @@ def export_prompts_csv(window_id: str | None = None, session_id: str | None = No
         query += " ORDER BY p.timestamp DESC"
         rows = conn.execute(query, params).fetchall()
         return _to_csv(_PROMPTS_COLS, [dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+# Advisor scope columns
+_COST_BY_REPO_COLS = ["repo_name", "session_count", "total_cost", "total_tokens"]
+_COST_BY_BRANCH_COLS = ["git_branch", "session_count", "total_cost", "total_tokens"]
+_COST_BY_TASK_COLS = ["task_type", "session_count", "total_cost", "total_tokens"]
+_RECOMMENDATIONS_COLS = [
+    "id", "session_id", "created_at", "severity", "type",
+    "message", "reason", "evidence", "suggested_action",
+    "estimated_benefit", "acknowledged",
+]
+_RISK_HISTORY_COLS = [
+    "id", "session_id", "created_at", "severity", "message",
+    "reason", "evidence", "suggested_action", "acknowledged",
+]
+
+
+def export_cost_by_repo_csv(days: int = 7) -> str:
+    """Return CSV of cost ranked by repo for the last {days} days."""
+    from .classify import get_cost_by_repo  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_repo(conn, days=days)
+        return _to_csv(_COST_BY_REPO_COLS, rows)
+    finally:
+        conn.close()
+
+
+def export_cost_by_branch_csv(days: int = 7) -> str:
+    """Return CSV of cost ranked by git branch for the last {days} days."""
+    from .classify import get_cost_by_branch  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_branch(conn, days=days)
+        return _to_csv(_COST_BY_BRANCH_COLS, rows)
+    finally:
+        conn.close()
+
+
+def export_cost_by_task_csv(days: int = 7) -> str:
+    """Return CSV of cost ranked by task type for the last {days} days."""
+    from .classify import get_cost_by_task  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_task(conn, days=days)
+        return _to_csv(_COST_BY_TASK_COLS, rows)
+    finally:
+        conn.close()
+
+
+def export_recommendations_csv() -> str:
+    """Return CSV of all advisor recommendations (newest first)."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM recommendations ORDER BY created_at DESC"
+        ).fetchall()
+        return _to_csv(_RECOMMENDATIONS_COLS, [dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+def export_risk_history_csv() -> str:
+    """Return CSV of session risk score recommendations (newest first)."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, session_id, created_at, severity, message,
+                   reason, evidence, suggested_action, acknowledged
+            FROM recommendations
+            WHERE type = 'session_risk_score'
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        return _to_csv(_RISK_HISTORY_COLS, [dict(r) for r in rows])
     finally:
         conn.close()
 

@@ -23,7 +23,11 @@ from .parser import parse_all
 from .sessions import rebuild_all, incremental_rebuild
 from .limits import get_caps, all_known_tiers, detect_tier
 from .reviewer import get_cached_review, run_review, MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU
-from .export import export_windows_csv, export_sessions_csv, export_prompts_csv
+from .export import (
+    export_windows_csv, export_sessions_csv, export_prompts_csv,
+    export_cost_by_repo_csv, export_cost_by_branch_csv, export_cost_by_task_csv,
+    export_recommendations_csv, export_risk_history_csv,
+)
 from .budgets import VALID_SCOPE_TYPES, evaluate_budget_rules
 
 logger = logging.getLogger(__name__)
@@ -658,14 +662,34 @@ def export_csv(
     scope: str = Query("windows"),
     window_id: Optional[str] = Query(None),
     session_id: Optional[str] = Query(None),
+    days: int = Query(7, ge=1, le=365),
 ):
-    """CSV export. scope=windows|sessions|prompts"""
+    """
+    CSV export.
+    scope=windows|sessions|prompts|cost_by_repo|cost_by_branch|cost_by_task|recommendations|risk_history
+    days: look-back window for cost_by_* scopes (default 7).
+    """
     if scope == "sessions":
         content = export_sessions_csv()
         filename = "sessions.csv"
     elif scope == "prompts":
         content = export_prompts_csv(window_id=window_id, session_id=session_id)
         filename = "prompts.csv"
+    elif scope == "cost_by_repo":
+        content = export_cost_by_repo_csv(days=days)
+        filename = f"cost_by_repo_{days}d.csv"
+    elif scope == "cost_by_branch":
+        content = export_cost_by_branch_csv(days=days)
+        filename = f"cost_by_branch_{days}d.csv"
+    elif scope == "cost_by_task":
+        content = export_cost_by_task_csv(days=days)
+        filename = f"cost_by_task_{days}d.csv"
+    elif scope == "recommendations":
+        content = export_recommendations_csv()
+        filename = "recommendations.csv"
+    elif scope == "risk_history":
+        content = export_risk_history_csv()
+        filename = "risk_history.csv"
     else:
         content = export_windows_csv()
         filename = "windows.csv"

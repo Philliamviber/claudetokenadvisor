@@ -8,6 +8,7 @@ import {
   getWeeklyForecast,
   getCostByTask,
   getCostByRepo,
+  getExportUrl,
 } from '../api';
 import type {
   Recommendation,
@@ -434,6 +435,37 @@ export default function Advisor() {
             <RecCard key={rec.id} rec={rec} onAck={handleAck} />
           ))
         )}
+      </section>
+
+      {/* ── Export ── */}
+      <section className="mb-8">
+        <h2 className="text-lg font-semibold mb-3" style={{ color: 'var(--text)' }}>
+          Export CSV
+        </h2>
+        <div className="flex flex-wrap gap-2">
+          {([
+            ['cost_by_repo', 'Cost by Repo'],
+            ['cost_by_branch', 'Cost by Branch'],
+            ['cost_by_task', 'Cost by Task'],
+            ['recommendations', 'Recommendations'],
+            ['risk_history', 'Risk History'],
+          ] as const).map(([scope, label]) => (
+            <a
+              key={scope}
+              href={getExportUrl(scope, { days: 7 })}
+              download
+              className="px-3 py-1.5 rounded border text-sm font-medium"
+              style={{
+                background: 'var(--surface)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+                textDecoration: 'none',
+              }}
+            >
+              {label} ↓
+            </a>
+          ))}
+        </div>
       </section>
 
       {/* ── Advisor insights ── */}
