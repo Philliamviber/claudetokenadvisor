@@ -12,6 +12,7 @@ from typing import Iterator
 from .config import settings
 from .pricing import compute_turn_cost_from_usage
 from .db import get_conn, init_db, upsert_event, get_ingest_state, set_ingest_state, reset_ingest_state
+from .redact import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,7 @@ def _parse_line(line: str, file_path: str) -> dict | None:
     if event_type == "user":
         content = message.get("content")
         if content:
-            user_text = _extract_user_text(content)
+            user_text = redact_secrets(_extract_user_text(content))
 
     return {
         "uuid": uuid_,
@@ -137,7 +138,7 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "repo_name": _extract_repo_name(cwd),
         "context_tokens_estimate": context_tokens_estimate,
         "user_text": user_text,
-        "raw_json": line,
+        "raw_json": None,  # PR6: stop storing raw transcript lines (data minimization)
     }
 
 

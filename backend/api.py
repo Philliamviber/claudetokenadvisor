@@ -564,6 +564,28 @@ def trigger_force_reparse():
 
 
 # ---------------------------------------------------------------------------
+# Routes: Admin / data minimization
+# ---------------------------------------------------------------------------
+
+@app.post("/admin/purge-raw-json")
+def purge_raw_json():
+    """
+    Wipe all raw_json blobs stored in the events table (data minimization).
+    New ingests no longer write raw_json (PR6), but this removes existing data.
+    Irreversible — re-ingest from JSONL files if raw events are needed.
+    """
+    conn = get_conn()
+    try:
+        result = conn.execute(
+            "UPDATE events SET raw_json = NULL WHERE raw_json IS NOT NULL"
+        )
+        conn.commit()
+        return {"ok": True, "rows_purged": result.rowcount}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

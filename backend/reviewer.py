@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, Tuple
 from .config import settings
 from .db import get_conn
+from .redact import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,9 @@ def run_review(
 
     if not prompt_text or not prompt_text.strip():
         return None, "Prompt text is empty — nothing to review"
+
+    # Redact secrets before sending to any external API
+    prompt_text = redact_secrets(prompt_text)
 
     try:
         client = _get_client()
