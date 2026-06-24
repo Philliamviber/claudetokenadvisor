@@ -129,6 +129,24 @@ CREATE TABLE IF NOT EXISTS ingest_state (
     last_offset INTEGER NOT NULL DEFAULT 0,
     last_mtime  REAL
 );
+
+CREATE TABLE IF NOT EXISTS recommendations (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id        TEXT,
+    created_at        TEXT NOT NULL,
+    severity          TEXT NOT NULL,   -- 'info' | 'warning' | 'critical'
+    type              TEXT NOT NULL,   -- rule identifier e.g. 'context_approaching_limit'
+    message           TEXT NOT NULL,
+    reason            TEXT,
+    evidence          TEXT,            -- JSON string
+    suggested_action  TEXT,
+    estimated_benefit TEXT,
+    acknowledged      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_recs_session  ON recommendations(session_id);
+CREATE INDEX IF NOT EXISTS idx_recs_severity ON recommendations(severity);
+CREATE INDEX IF NOT EXISTS idx_recs_ack      ON recommendations(acknowledged);
 """
 
 
