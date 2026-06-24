@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS events (
     cache_write_1h_tokens  INTEGER DEFAULT 0,
     -- computed notional cost (USD, nullable when model unknown)
     notional_cost REAL,
+    -- derived fields (PR5)
+    repo_name               TEXT,    -- last segment of cwd (nullable)
+    context_tokens_estimate INTEGER, -- input + cache_read + cache_creation (assistant turns only)
     -- raw user content text (truncated at 10000 chars for privacy)
     user_text     TEXT,
     -- full raw JSON blob (for drill-down)
@@ -131,11 +134,17 @@ CREATE TABLE IF NOT EXISTS ingest_state (
 
 def _run_migrations(conn: sqlite3.Connection):
     """Additive schema migrations — safe to call on an existing DB."""
-    existing = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
-    if "has_subagents" not in existing:
+    prompts_cols = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
+    if "has_subagents" not in prompts_cols:
         conn.execute("ALTER TABLE prompts ADD COLUMN has_subagents INTEGER DEFAULT 0")
-    if "subagent_fanout" not in existing:
+    if "subagent_fanout" not in prompts_cols:
         conn.execute("ALTER TABLE prompts ADD COLUMN subagent_fanout INTEGER DEFAULT 0")
+
+    events_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    if "repo_name" not in events_cols:
+        conn.execute("ALTER TABLE events ADD COLUMN repo_name TEXT")
+    if "context_tokens_estimate" not in events_cols:
+        conn.execute("ALTER TABLE events ADD COLUMN context_tokens_estimate INTEGER")
     conn.commit()
 
 
@@ -158,6 +167,11 @@ def init_db():
 
 def upsert_event(conn: sqlite3.Connection, event: dict):
     """Idempotent insert-or-replace for a parsed event."""
+    row = {
+        "repo_name": None,
+        "context_tokens_estimate": None,
+        **event,
+    }
     conn.execute(
         """
         INSERT INTO events (
@@ -165,13 +179,15 @@ def upsert_event(conn: sqlite3.Connection, event: dict):
             model, is_sidechain, cwd, git_branch, version, entrypoint, user_type, parent_uuid,
             input_tokens, output_tokens, cache_read_input_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens,
-            notional_cost, user_text, raw_json
+            notional_cost, repo_name, context_tokens_estimate,
+            user_text, raw_json
         ) VALUES (
             :uuid, :request_id, :session_id, :file_path, :event_type, :timestamp,
             :model, :is_sidechain, :cwd, :git_branch, :version, :entrypoint, :user_type, :parent_uuid,
             :input_tokens, :output_tokens, :cache_read_input_tokens,
             :cache_write_5m_tokens, :cache_write_1h_tokens,
-            :notional_cost, :user_text, :raw_json
+            :notional_cost, :repo_name, :context_tokens_estimate,
+            :user_text, :raw_json
         )
         ON CONFLICT(uuid) DO UPDATE SET
             request_id = excluded.request_id,
@@ -193,10 +209,12 @@ def upsert_event(conn: sqlite3.Connection, event: dict):
             cache_write_5m_tokens = excluded.cache_write_5m_tokens,
             cache_write_1h_tokens = excluded.cache_write_1h_tokens,
             notional_cost = excluded.notional_cost,
+            repo_name = excluded.repo_name,
+            context_tokens_estimate = excluded.context_tokens_estimate,
             user_text = excluded.user_text,
             raw_json = excluded.raw_json
         """,
-        event,
+        row,
     )
 
 

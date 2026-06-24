@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterator
 from .config import settings
 from .pricing import compute_turn_cost_from_usage
@@ -16,6 +16,15 @@ from .db import get_conn, init_db, upsert_event, get_ingest_state, set_ingest_st
 logger = logging.getLogger(__name__)
 
 MAX_USER_TEXT = 10_000  # chars to store in DB (privacy: truncate, don't skip)
+
+
+def _extract_repo_name(cwd: str | None) -> str | None:
+    """Return the last path segment of cwd (handles both Unix and Windows paths)."""
+    if not cwd:
+        return None
+    # Normalise to forward slashes so PurePosixPath works on Windows paths too
+    name = PurePosixPath(cwd.replace("\\", "/")).name
+    return name or None
 
 
 def _normalize_timestamp(ts: str) -> str:
@@ -90,6 +99,14 @@ def _parse_line(line: str, file_path: str) -> dict | None:
     if model and event_type == "assistant":
         notional_cost = compute_turn_cost_from_usage(model, usage)
 
+    # context_tokens_estimate: tokens the model actually processed this turn.
+    # Formula (locked in plan §1): input + cache_read + cache_creation (5m + 1h).
+    # Only meaningful for assistant turns; NULL for user/system/summary.
+    context_tokens_estimate = None
+    if event_type == "assistant":
+        context_tokens_estimate = input_tokens + cache_read + cache_5m + cache_1h
+
+    cwd = obj.get("cwd")
     user_text = None
     if event_type == "user":
         content = message.get("content")
@@ -105,7 +122,7 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "model": model,
         "timestamp": _normalize_timestamp(obj.get("timestamp", "")),
         "is_sidechain": 1 if obj.get("isSidechain") else 0,
-        "cwd": obj.get("cwd"),
+        "cwd": cwd,
         "git_branch": obj.get("gitBranch"),
         "version": obj.get("version"),
         "entrypoint": obj.get("entrypoint"),
@@ -117,6 +134,8 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "cache_write_5m_tokens": cache_5m,
         "cache_write_1h_tokens": cache_1h,
         "notional_cost": notional_cost,
+        "repo_name": _extract_repo_name(cwd),
+        "context_tokens_estimate": context_tokens_estimate,
         "user_text": user_text,
         "raw_json": line,
     }
