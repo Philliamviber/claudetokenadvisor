@@ -870,6 +870,124 @@ def get_weekly_forecast(emit_recommendations: bool = Query(True)):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Session Risk Score (C2, PR11)
+# ---------------------------------------------------------------------------
+
+@app.get("/sessions/{session_id}/risk")
+def get_session_risk(
+    session_id: str,
+    emit_recommendation: bool = Query(True),
+):
+    """
+    C2 — Session risk score: 0–100 weighted score with Low/Medium/High/Critical label.
+
+    Available factors: context tokens (weight 30), subagent fan-out (25),
+    weekly usage % (10).
+    Deferred to PR17: repeated errors (20), cost-since-last-change (15).
+    partial_signals=True until all five factors are active.
+    Distinct from AI prompt_score (returned by /prompts/{uuid}/review).
+
+    When emit_recommendation=true (default): persists a feed recommendation when
+    risk level is Medium or above, deduped by (session_id, type) in the feed.
+    """
+    from .risk import compute_session_risk  # noqa: PLC0415
+    from .advisor import rule_session_risk, save_recommendation  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        # Confirm session exists
+        session_row = conn.execute(
+            "SELECT session_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if session_row is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        # Peak context tokens (assistant events only, same as C3)
+        ctx_row = conn.execute(
+            """
+            SELECT COALESCE(MAX(context_tokens_estimate), 0) AS peak_context
+            FROM events
+            WHERE session_id = ?
+              AND event_type = 'assistant'
+              AND context_tokens_estimate IS NOT NULL
+            """,
+            (session_id,),
+        ).fetchone()
+        peak_context = (ctx_row["peak_context"] or 0) if ctx_row else 0
+
+        # Max subagent fan-out from prompts table (PR4)
+        fanout_row = conn.execute(
+            "SELECT COALESCE(MAX(subagent_fanout), 0) AS max_fanout FROM prompts WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        max_fanout = (fanout_row["max_fanout"] or 0) if fanout_row else 0
+
+        # Worst weekly usage % across all models (None when caps unknown)
+        weekly_pct = _compute_worst_weekly_pct(conn)
+
+        risk = compute_session_risk(
+            session_id=session_id,
+            peak_context_tokens=peak_context,
+            max_subagent_fanout=max_fanout,
+            weekly_pct=weekly_pct,
+        )
+
+        if emit_recommendation:
+            rec = rule_session_risk(
+                session_id=session_id,
+                peak_context_tokens=peak_context,
+                max_subagent_fanout=max_fanout,
+                weekly_pct=weekly_pct,
+            )
+            if rec:
+                save_recommendation(conn, rec)
+                conn.commit()
+
+        return risk
+    finally:
+        conn.close()
+
+
+def _compute_worst_weekly_pct(conn) -> Optional[float]:
+    """
+    Compute worst weekly usage % across all models.
+    Returns None when caps are unknown (no fake percentages).
+    """
+    caps = get_caps()
+    if not caps.get("known", False):
+        return None
+    weekly_caps: dict = caps.get("weekly_per_model", {})
+    if not weekly_caps:
+        return None
+
+    now = datetime.now(timezone.utc)
+    week_ago = (now - timedelta(days=7)).isoformat()
+
+    rows = conn.execute(
+        """
+        SELECT model,
+               SUM(total_input_tokens + total_output_tokens +
+                   total_cache_read_tokens + total_cache_write_5m_tokens +
+                   total_cache_write_1h_tokens) AS total_tokens
+        FROM prompts
+        WHERE timestamp >= ? AND model IS NOT NULL
+        GROUP BY model
+        """,
+        (week_ago,),
+    ).fetchall()
+
+    worst: Optional[float] = None
+    for row in rows:
+        cap = weekly_caps.get(row["model"])
+        if cap and cap > 0 and row["total_tokens"]:
+            pct = row["total_tokens"] / cap * 100.0
+            if worst is None or pct > worst:
+                worst = pct
+    return worst
+
+
+# ---------------------------------------------------------------------------
 # Routes: Admin / data minimization
 # ---------------------------------------------------------------------------
 

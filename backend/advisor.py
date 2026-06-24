@@ -548,6 +548,75 @@ def rule_split_on_task_types(
     return None
 
 
+# ---------------------------------------------------------------------------
+# C2 — Session Risk Score rule (wraps risk.py, emits to the feed)
+# ---------------------------------------------------------------------------
+
+def rule_session_risk(
+    *,
+    session_id: Optional[str] = None,
+    peak_context_tokens: Optional[int] = None,
+    max_subagent_fanout: Optional[int] = None,
+    weekly_pct: Optional[float] = None,
+) -> Optional[Recommendation]:
+    """
+    C2 — Emit an advisor recommendation when session risk is Medium or above.
+
+    Returns None for Low risk (score < 25).
+    Uses risk.compute_session_risk() for the weighted score.
+    Distinct from AI prompt_score.
+    """
+    from .risk import compute_session_risk  # noqa: PLC0415
+
+    result = compute_session_risk(
+        session_id=session_id,
+        peak_context_tokens=peak_context_tokens,
+        max_subagent_fanout=max_subagent_fanout,
+        weekly_pct=weekly_pct,
+    )
+    level = result["level"]
+
+    if level == "low":
+        return None
+
+    severity = "critical" if level == "critical" else "warning"
+    score = result["score"]
+
+    # Top two available contributing factors for the reason text
+    top_factors = [
+        f for f in result["factors"] if f["available"] and f["contribution"] > 0
+    ][:2]
+    reason_parts = [
+        f"{f['name']} contributes {f['contribution']}/{f['weight']}"
+        for f in top_factors
+    ]
+    reason = (
+        f"Session risk score is {score}/100 ({level})."
+        + (" " + "; ".join(reason_parts) if reason_parts else "")
+        + (" [partial signals — error/cost factors active in PR17]"
+           if result["partial_signals"] else "")
+    )
+
+    return Recommendation(
+        session_id=session_id,
+        severity=severity,
+        type="session_risk_score",
+        message=result["recommendation"],
+        reason=reason,
+        evidence=json.dumps({
+            "score": score,
+            "level": level,
+            "partial_signals": result["partial_signals"],
+            "factors": result["factors"],
+        }),
+        suggested_action=result["recommendation"],
+        estimated_benefit=(
+            "Reducing risk factors (context, fan-out, weekly burn) improves "
+            "session efficiency and prevents runaway cost."
+        ),
+    )
+
+
 def compute_compact_clear_split_verdict(
     peak_context_tokens: int,
     repo_names: list[str],
