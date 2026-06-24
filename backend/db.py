@@ -167,6 +167,37 @@ CREATE TABLE IF NOT EXISTS task_type_overrides (
     task_type   TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS command_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_uuid  TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    tool_use_id TEXT NOT NULL UNIQUE,
+    tool_name   TEXT NOT NULL,
+    command     TEXT,
+    agent_name  TEXT,
+    is_error    INTEGER NOT NULL DEFAULT 0,
+    error_text  TEXT,
+    error_sig   TEXT,
+    timestamp   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cmdevt_session ON command_events(session_id);
+CREATE INDEX IF NOT EXISTS idx_cmdevt_tool    ON command_events(tool_name);
+CREATE INDEX IF NOT EXISTS idx_cmdevt_error   ON command_events(is_error);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_uuid    TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    tool_use_id   TEXT NOT NULL UNIQUE,
+    artifact_type TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    timestamp     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_type    ON artifacts(artifact_type);
 """
 
 
@@ -444,3 +475,63 @@ def delete_budget_rule(conn: sqlite3.Connection, rule_id: int) -> bool:
     """Delete a budget rule by id. Returns True if a row was deleted."""
     cursor = conn.execute("DELETE FROM budget_rules WHERE id = ?", (rule_id,))
     return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# command_events + artifacts (PR16)
+# ---------------------------------------------------------------------------
+
+def upsert_command_event(conn: sqlite3.Connection, event: dict):
+    """Idempotent insert for a tool_use block (Bash, Task, etc.)."""
+    conn.execute(
+        """
+        INSERT INTO command_events (
+            event_uuid, session_id, tool_use_id, tool_name, command, agent_name, timestamp
+        ) VALUES (
+            :event_uuid, :session_id, :tool_use_id, :tool_name, :command, :agent_name, :timestamp
+        )
+        ON CONFLICT(tool_use_id) DO UPDATE SET
+            event_uuid  = excluded.event_uuid,
+            session_id  = excluded.session_id,
+            tool_name   = excluded.tool_name,
+            command     = excluded.command,
+            agent_name  = excluded.agent_name
+        """,
+        event,
+    )
+
+
+def upsert_artifact(conn: sqlite3.Connection, artifact: dict):
+    """Idempotent insert for a file-change tool_use (Edit/Write)."""
+    conn.execute(
+        """
+        INSERT INTO artifacts (
+            event_uuid, session_id, tool_use_id, artifact_type, file_path, timestamp
+        ) VALUES (
+            :event_uuid, :session_id, :tool_use_id, :artifact_type, :file_path, :timestamp
+        )
+        ON CONFLICT(tool_use_id) DO UPDATE SET
+            event_uuid    = excluded.event_uuid,
+            session_id    = excluded.session_id,
+            artifact_type = excluded.artifact_type,
+            file_path     = excluded.file_path
+        """,
+        artifact,
+    )
+
+
+def update_command_event_error(
+    conn: sqlite3.Connection,
+    tool_use_id: str,
+    error_text: str,
+    error_sig: str,
+):
+    """Mark a command_event as failed and store the normalized error."""
+    conn.execute(
+        """
+        UPDATE command_events
+        SET is_error = 1, error_text = ?, error_sig = ?
+        WHERE tool_use_id = ?
+        """,
+        (error_text, error_sig, tool_use_id),
+    )

@@ -6,12 +6,17 @@ Append-aware: tracks file offsets in ingest_state table.
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterator
 from .config import settings
 from .pricing import compute_turn_cost_from_usage
-from .db import get_conn, init_db, upsert_event, get_ingest_state, set_ingest_state, reset_ingest_state
+from .db import (
+    get_conn, init_db, upsert_event,
+    get_ingest_state, set_ingest_state, reset_ingest_state,
+    upsert_command_event, upsert_artifact, update_command_event_error,
+)
 from .redact import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -65,6 +70,122 @@ def _extract_user_text(content) -> str:
     return ""
 
 
+_PATH_RE    = re.compile(r'(?:[A-Za-z]:)?(?:[/\\][^\s/\\,:]+)+')
+_LINENUM_RE = re.compile(r'\b\d+:\d+\b')
+_NUM_RE     = re.compile(r'\b\d+\b')
+
+
+def _normalize_error_sig(text: str) -> str:
+    """Return a stable, de-duplicatable signature for an error string.
+
+    Strips file paths, line:col refs, and bare numbers so the same logical
+    error yields the same sig even when paths or offsets vary.
+    """
+    if not text:
+        return ""
+    sig = _PATH_RE.sub('<path>', text.strip())
+    sig = _LINENUM_RE.sub('N:N', sig)
+    sig = _NUM_RE.sub('N', sig)
+    return sig.lower().strip()[:200]
+
+
+def _extract_tool_uses(obj: dict, event_uuid: str, timestamp: str) -> tuple[list, list]:
+    """Extract tool_use blocks from an assistant message.
+
+    Returns (cmd_events_list, artifacts_list).
+    Handles Bash (command + redaction), Task (agent_name), Edit/Write (file_path).
+    """
+    message = obj.get("message") or {}
+    content = message.get("content") or []
+    if not isinstance(content, list):
+        return [], []
+
+    session_id = obj.get("sessionId", "")
+    cmd_events: list[dict] = []
+    artifacts: list[dict] = []
+
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        tool_use_id = block.get("id", "")
+        if not tool_use_id:
+            continue
+        tool_name = block.get("name", "")
+        inputs = block.get("input") or {}
+
+        if tool_name == "Bash":
+            raw_cmd = inputs.get("command") or ""
+            cmd_events.append({
+                "event_uuid": event_uuid,
+                "session_id": session_id,
+                "tool_use_id": tool_use_id,
+                "tool_name": tool_name,
+                "command": redact_secrets(raw_cmd),
+                "agent_name": None,
+                "timestamp": timestamp,
+            })
+        elif tool_name == "Task":
+            cmd_events.append({
+                "event_uuid": event_uuid,
+                "session_id": session_id,
+                "tool_use_id": tool_use_id,
+                "tool_name": tool_name,
+                "command": None,
+                "agent_name": inputs.get("subagent_type"),
+                "timestamp": timestamp,
+            })
+        elif tool_name in ("Edit", "Write"):
+            fp = inputs.get("file_path", "")
+            if fp:
+                artifacts.append({
+                    "event_uuid": event_uuid,
+                    "session_id": session_id,
+                    "tool_use_id": tool_use_id,
+                    "artifact_type": tool_name.lower(),
+                    "file_path": fp,
+                    "timestamp": timestamp,
+                })
+
+    return cmd_events, artifacts
+
+
+def _extract_tool_errors(obj: dict) -> list[dict]:
+    """Extract error info from tool_result blocks in a user message.
+
+    Returns list of {tool_use_id, error_text, error_sig} for is_error=true results.
+    """
+    message = obj.get("message") or {}
+    content = message.get("content") or []
+    if not isinstance(content, list):
+        return []
+
+    errors: list[dict] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        if not block.get("is_error"):
+            continue
+        tool_use_id = block.get("tool_use_id", "")
+        if not tool_use_id:
+            continue
+        err_content = block.get("content", "")
+        if isinstance(err_content, list):
+            error_text = " ".join(
+                b.get("text", "") for b in err_content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        else:
+            error_text = str(err_content) if err_content else ""
+        error_text = (redact_secrets(error_text) or "")[:2000]
+        errors.append({
+            "tool_use_id": tool_use_id,
+            "error_text": error_text,
+            "error_sig": _normalize_error_sig(error_text),
+        })
+
+    return errors
+
+
 def _parse_line(line: str, file_path: str) -> dict | None:
     """Parse one JSONL line into a normalized event dict. Returns None on skip."""
     line = line.strip()
@@ -108,11 +229,22 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         context_tokens_estimate = input_tokens + cache_read + cache_5m + cache_1h
 
     cwd = obj.get("cwd")
+    ts = _normalize_timestamp(obj.get("timestamp", ""))
+
     user_text = None
     if event_type == "user":
         content = message.get("content")
         if content:
             user_text = redact_secrets(_extract_user_text(content))
+
+    # PR16: extract tool_use / tool_result data from message content
+    cmd_events: list = []
+    artifacts_: list = []
+    tool_errors: list = []
+    if event_type == "assistant":
+        cmd_events, artifacts_ = _extract_tool_uses(obj, uuid_, ts)
+    elif event_type == "user":
+        tool_errors = _extract_tool_errors(obj)
 
     return {
         "uuid": uuid_,
@@ -121,7 +253,7 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "file_path": file_path,
         "event_type": event_type,
         "model": model,
-        "timestamp": _normalize_timestamp(obj.get("timestamp", "")),
+        "timestamp": ts,
         "is_sidechain": 1 if obj.get("isSidechain") else 0,
         "cwd": cwd,
         "git_branch": obj.get("gitBranch"),
@@ -139,6 +271,10 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "context_tokens_estimate": context_tokens_estimate,
         "user_text": user_text,
         "raw_json": None,  # PR6: stop storing raw transcript lines (data minimization)
+        # PR16 side-channel data (not stored in events; consumed by parse_file)
+        "_cmd_events": cmd_events,
+        "_artifacts": artifacts_,
+        "_tool_errors": tool_errors,
     }
 
 
@@ -201,6 +337,21 @@ def parse_file(file_path: Path, conn) -> list[dict]:
                 upsert_event(conn, ev)
             except Exception as e:
                 logger.warning("Failed to upsert event %s: %s", ev.get("uuid"), e)
+            for ce in ev.get("_cmd_events", []):
+                try:
+                    upsert_command_event(conn, ce)
+                except Exception as e:
+                    logger.warning("Failed to upsert command_event %s: %s", ce.get("tool_use_id"), e)
+            for art in ev.get("_artifacts", []):
+                try:
+                    upsert_artifact(conn, art)
+                except Exception as e:
+                    logger.warning("Failed to upsert artifact %s: %s", art.get("tool_use_id"), e)
+            for te in ev.get("_tool_errors", []):
+                try:
+                    update_command_event_error(conn, te["tool_use_id"], te["error_text"], te["error_sig"])
+                except Exception as e:
+                    logger.warning("Failed to update command_event error %s: %s", te.get("tool_use_id"), e)
         set_ingest_state(conn, fpath_str, new_offset, mtime)
         conn.commit()
         if events:
