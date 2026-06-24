@@ -7,12 +7,19 @@ Group parsed events into:
 Subagent tokens roll up into parent prompt AND tracked separately.
 """
 import logging
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from .db import get_conn, upsert_prompt, upsert_session, upsert_window
 from .pricing import compute_turn_cost
 
 logger = logging.getLogger(__name__)
+
+# Matches <uuid>/subagents/agent-N pattern in file paths (forward or backslash)
+_SUBAGENT_PATH_RE = re.compile(
+    r'[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[/\\]subagents[/\\]agent-',
+    re.IGNORECASE,
+)
 
 WINDOW_DURATION = timedelta(hours=5)
 WINDOW_GAP_THRESHOLD = timedelta(hours=5)  # no activity for 5h → new window
@@ -32,6 +39,51 @@ def _parse_ts(ts: str) -> Optional[datetime]:
 def _ts_key(ts_str: str) -> datetime:
     """Sort key: parsed UTC datetime, falling back to epoch for unparseable strings."""
     return _parse_ts(ts_str) or _EPOCH
+
+
+def extract_parent_session_id(file_path: str) -> Optional[str]:
+    """Extract parent session UUID from a subagent file path.
+
+    Subagent paths follow: .../<parent-uuid>/subagents/agent-N.jsonl
+    Returns None if the path does not match the subagent layout.
+    """
+    if not file_path:
+        return None
+    m = _SUBAGENT_PATH_RE.search(file_path)
+    return m.group(1).lower() if m else None
+
+
+def _build_subagent_map(events: list[dict]) -> dict[str, str]:
+    """Return {subagent_session_id: parent_session_id} derived from file-path linkage."""
+    sub_map: dict[str, str] = {}
+    for ev in events:
+        if ev.get("is_sidechain") and ev.get("session_id"):
+            parent_sid = extract_parent_session_id(ev.get("file_path", ""))
+            if parent_sid:
+                sub_map[ev["session_id"]] = parent_sid
+    return sub_map
+
+
+def _build_subagent_map_from_db(conn) -> dict[str, str]:
+    """Query the DB for all sidechain events and build the subagent → parent map."""
+    rows = conn.execute(
+        "SELECT DISTINCT session_id, file_path FROM events WHERE is_sidechain = 1"
+    ).fetchall()
+    sub_map: dict[str, str] = {}
+    for row in rows:
+        sid = row["session_id"]
+        parent_sid = extract_parent_session_id(row["file_path"])
+        if sid and parent_sid:
+            sub_map[sid] = parent_sid
+    return sub_map
+
+
+def _invert_map(sub_map: dict[str, str]) -> dict[str, set]:
+    """Invert {sub_sid: parent_sid} → {parent_sid: {sub_sid, ...}}."""
+    inv: dict[str, set] = {}
+    for sub_sid, parent_sid in sub_map.items():
+        inv.setdefault(parent_sid, set()).add(sub_sid)
+    return inv
 
 
 def _sum_tokens(events: list[dict]) -> dict:
@@ -61,8 +113,9 @@ def _sum_tokens(events: list[dict]) -> dict:
 def build_prompts(events: list[dict]) -> list[dict]:
     """
     Group events into prompts.
-    A prompt = one user event + all subsequent assistant events until the next user event.
-    Subagent events (is_sidechain=1) are included in rollups.
+    A prompt = one non-sidechain user event + all subsequent assistant events until the
+    next non-sidechain user event.  Sidechain assistant events (subagent turns) are rolled
+    up into the enclosing prompt's subagent subtotals.
     """
     sorted_events = sorted(events, key=lambda e: _ts_key(e.get("timestamp", "")))
 
@@ -70,12 +123,13 @@ def build_prompts(events: list[dict]) -> list[dict]:
     i = 0
     while i < len(sorted_events):
         ev = sorted_events[i]
-        if ev["event_type"] != "user":
+        # Skip non-user events AND sidechain user events — they are not prompt starters
+        if ev["event_type"] != "user" or ev.get("is_sidechain"):
             i += 1
             continue
 
         user_ev = ev
-        # Collect following assistant events until next user event
+        # Collect following assistant events until next non-sidechain user event
         j = i + 1
         turn_events = []
         subagent_events = []
@@ -94,6 +148,8 @@ def build_prompts(events: list[dict]) -> list[dict]:
         totals, cost, model = _sum_tokens(all_assistant)
         sub_totals, _, _ = _sum_tokens(subagent_events)
 
+        subagent_fanout = len({e["session_id"] for e in subagent_events if e.get("session_id")})
+
         # Determine dominant model (most expensive / most output)
         if not model and turn_events:
             model = turn_events[-1].get("model")
@@ -111,6 +167,8 @@ def build_prompts(events: list[dict]) -> list[dict]:
             "total_cache_write_1h_tokens": totals["total_cache_write_1h_tokens"],
             "subagent_input_tokens": sub_totals["total_input_tokens"],
             "subagent_output_tokens": sub_totals["total_output_tokens"],
+            "has_subagents": 1 if subagent_events else 0,
+            "subagent_fanout": subagent_fanout,
             "notional_cost": cost if cost > 0 else None,
             "user_text": user_ev.get("user_text"),
         }
@@ -223,23 +281,49 @@ def incremental_rebuild(new_events: list[dict]) -> dict:
     table (lightweight — no raw_json blobs).
 
     Falls back to a no-op when new_events is empty.
+
+    Subagent awareness (PR4): if a touched session is a subagent session, its
+    parent session is also added to the rebuild set so parent prompt totals stay
+    accurate.  Subagent events are then merged into the parent's build_prompts
+    call rather than building standalone prompts.
     """
     if not new_events:
         return {"sessions": 0, "prompts": 0, "windows": 0}
 
-    touched_session_ids = {ev["session_id"] for ev in new_events if ev.get("session_id")}
-    if not touched_session_ids:
+    touched = {ev["session_id"] for ev in new_events if ev.get("session_id")}
+    if not touched:
         return {"sessions": 0, "prompts": 0, "windows": 0}
 
     conn = get_conn()
     try:
-        total_prompts = 0
+        # Build full subagent map from DB (new events are already committed)
+        sub_map = _build_subagent_map_from_db(conn)
+        parent_to_subs = _invert_map(sub_map)
 
-        for sid in touched_session_ids:
-            rows = conn.execute(
+        # Expand touched set: if a subagent session was touched, also touch its parent
+        for sid in list(touched):
+            parent = sub_map.get(sid)
+            if parent:
+                touched.add(parent)
+
+        # Only rebuild non-subagent sessions; subagent events come in via parent
+        parent_sids = {sid for sid in touched if sid not in sub_map}
+
+        total_prompts = 0
+        for sid in parent_sids:
+            # Fetch parent-session events
+            parent_rows = conn.execute(
                 "SELECT * FROM events WHERE session_id = ?", (sid,)
             ).fetchall()
-            session_events = [dict(r) for r in rows]
+            session_events = [dict(r) for r in parent_rows]
+
+            # Merge in linked subagent events
+            for sub_sid in parent_to_subs.get(sid, set()):
+                sub_rows = conn.execute(
+                    "SELECT * FROM events WHERE session_id = ?", (sub_sid,)
+                ).fetchall()
+                session_events.extend(dict(r) for r in sub_rows)
+
             if not session_events:
                 continue
 
@@ -266,10 +350,10 @@ def incremental_rebuild(new_events: list[dict]) -> dict:
         conn.commit()
         logger.info(
             "Incremental rebuild complete: %d sessions, %d prompts, %d windows",
-            len(touched_session_ids), total_prompts, len(windows),
+            len(parent_sids), total_prompts, len(windows),
         )
         return {
-            "sessions": len(touched_session_ids),
+            "sessions": len(parent_sids),
             "prompts": total_prompts,
             "windows": len(windows),
         }
@@ -291,19 +375,30 @@ def rebuild_all():
         events = [dict(r) for r in rows]
         logger.info("Rebuilding sessions/prompts/windows from %d events", len(events))
 
-        # Build CC sessions
+        # Build subagent linkage: subagent_session_id → parent_session_id
+        sub_map = _build_subagent_map(events)
+        parent_to_subs = _invert_map(sub_map)
+
+        # Build CC sessions (one row per session_id, including subagent sessions)
         cc_sessions = build_cc_sessions(events)
         for s in cc_sessions:
             upsert_session(conn, s)
 
-        # Build prompts per session
+        # Build prompts: parent sessions get subagent events merged in
         all_prompts = []
         by_session: dict[str, list[dict]] = {}
         for ev in events:
             by_session.setdefault(ev["session_id"], []).append(ev)
 
         for sid, evs in by_session.items():
-            prompts = build_prompts(evs)
+            if sid in sub_map:
+                # Subagent session — events handled via parent; skip standalone prompt build
+                continue
+            # Merge in events from all linked subagent sessions
+            combined = list(evs)
+            for sub_sid in parent_to_subs.get(sid, set()):
+                combined.extend(by_session.get(sub_sid, []))
+            prompts = build_prompts(combined)
             all_prompts.extend(prompts)
 
         # Assign windows globally (across all sessions)

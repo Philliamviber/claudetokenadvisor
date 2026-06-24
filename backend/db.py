@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS prompts (
     -- subagent subtotals
     subagent_input_tokens        INTEGER DEFAULT 0,
     subagent_output_tokens       INTEGER DEFAULT 0,
+    -- subagent fan-out (PR4)
+    has_subagents                INTEGER DEFAULT 0,
+    subagent_fanout              INTEGER DEFAULT 0,
     notional_cost                REAL,
     user_text                    TEXT,
     review_id                    INTEGER   -- FK to reviews
@@ -126,6 +129,16 @@ CREATE TABLE IF NOT EXISTS ingest_state (
 """
 
 
+def _run_migrations(conn: sqlite3.Connection):
+    """Additive schema migrations — safe to call on an existing DB."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
+    if "has_subagents" not in existing:
+        conn.execute("ALTER TABLE prompts ADD COLUMN has_subagents INTEGER DEFAULT 0")
+    if "subagent_fanout" not in existing:
+        conn.execute("ALTER TABLE prompts ADD COLUMN subagent_fanout INTEGER DEFAULT 0")
+    conn.commit()
+
+
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -137,6 +150,7 @@ def init_db():
     try:
         conn.executescript(DDL)
         conn.commit()
+        _run_migrations(conn)
         logger.info("Database initialized at %s", DB_PATH)
     finally:
         conn.close()
@@ -215,6 +229,12 @@ def upsert_session(conn: sqlite3.Connection, session: dict):
 
 
 def upsert_prompt(conn: sqlite3.Connection, prompt: dict):
+    # Supply defaults for columns added in PR4 so callers don't need to set them
+    row = {
+        "has_subagents": 0,
+        "subagent_fanout": 0,
+        **prompt,
+    }
     conn.execute(
         """
         INSERT INTO prompts (
@@ -222,12 +242,14 @@ def upsert_prompt(conn: sqlite3.Connection, prompt: dict):
             total_input_tokens, total_output_tokens, total_cache_read_tokens,
             total_cache_write_5m_tokens, total_cache_write_1h_tokens,
             subagent_input_tokens, subagent_output_tokens,
+            has_subagents, subagent_fanout,
             notional_cost, user_text
         ) VALUES (
             :prompt_uuid, :session_id, :window_id, :timestamp, :model,
             :total_input_tokens, :total_output_tokens, :total_cache_read_tokens,
             :total_cache_write_5m_tokens, :total_cache_write_1h_tokens,
             :subagent_input_tokens, :subagent_output_tokens,
+            :has_subagents, :subagent_fanout,
             :notional_cost, :user_text
         )
         ON CONFLICT(prompt_uuid) DO UPDATE SET
@@ -239,9 +261,11 @@ def upsert_prompt(conn: sqlite3.Connection, prompt: dict):
             total_cache_write_1h_tokens = excluded.total_cache_write_1h_tokens,
             subagent_input_tokens = excluded.subagent_input_tokens,
             subagent_output_tokens = excluded.subagent_output_tokens,
+            has_subagents = excluded.has_subagents,
+            subagent_fanout = excluded.subagent_fanout,
             notional_cost = excluded.notional_cost
         """,
-        prompt,
+        row,
     )
 
 
