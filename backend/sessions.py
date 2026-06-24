@@ -216,6 +216,67 @@ def build_cc_sessions(events: list[dict]) -> list[dict]:
     return sessions
 
 
+def incremental_rebuild(new_events: list[dict]) -> dict:
+    """
+    Incremental rebuild: re-processes only sessions/prompts for session_ids
+    touched by new_events.  Windows are re-assigned globally from the prompts
+    table (lightweight — no raw_json blobs).
+
+    Falls back to a no-op when new_events is empty.
+    """
+    if not new_events:
+        return {"sessions": 0, "prompts": 0, "windows": 0}
+
+    touched_session_ids = {ev["session_id"] for ev in new_events if ev.get("session_id")}
+    if not touched_session_ids:
+        return {"sessions": 0, "prompts": 0, "windows": 0}
+
+    conn = get_conn()
+    try:
+        total_prompts = 0
+
+        for sid in touched_session_ids:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE session_id = ?", (sid,)
+            ).fetchall()
+            session_events = [dict(r) for r in rows]
+            if not session_events:
+                continue
+
+            for s in build_cc_sessions(session_events):
+                upsert_session(conn, s)
+
+            prompts = build_prompts(session_events)
+            total_prompts += len(prompts)
+            for p in prompts:
+                upsert_prompt(conn, p)
+
+        # Re-assign windows globally from all prompts (no raw_json — lightweight)
+        all_prompt_rows = conn.execute("SELECT * FROM prompts").fetchall()
+        all_prompts = [dict(r) for r in all_prompt_rows]
+        windows = assign_windows(all_prompts)
+        for w in windows:
+            upsert_window(conn, w)
+        for p in all_prompts:
+            conn.execute(
+                "UPDATE prompts SET window_id = ? WHERE prompt_uuid = ?",
+                (p["window_id"], p["prompt_uuid"]),
+            )
+
+        conn.commit()
+        logger.info(
+            "Incremental rebuild complete: %d sessions, %d prompts, %d windows",
+            len(touched_session_ids), total_prompts, len(windows),
+        )
+        return {
+            "sessions": len(touched_session_ids),
+            "prompts": total_prompts,
+            "windows": len(windows),
+        }
+    finally:
+        conn.close()
+
+
 def rebuild_all():
     """
     Full rebuild of prompts, sessions, windows from events already in DB.

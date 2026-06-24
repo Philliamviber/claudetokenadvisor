@@ -3,6 +3,7 @@ FastAPI application for ClaudeTokenAdvisor.
 Run with: uvicorn backend.api:app --reload --port 8000
 """
 import logging
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from fastapi.responses import Response
 from .config import settings, load_pricing
 from .db import get_conn, init_db
 from .parser import parse_all
-from .sessions import rebuild_all
+from .sessions import rebuild_all, incremental_rebuild
 from .limits import get_caps, all_known_tiers, detect_tier
 from .reviewer import get_cached_review, run_review, MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU
 from .export import export_windows_csv, export_sessions_csv, export_prompts_csv
@@ -38,6 +39,9 @@ async def lifespan(app: FastAPI):
         logger.error("Startup ingest failed (non-fatal): %s", e)
     yield
 
+
+# Process-level lock: only one ingest/rebuild runs at a time (BUG-6)
+_INGEST_LOCK = threading.Lock()
 
 app = FastAPI(
     title="ClaudeTokenAdvisor",
@@ -517,23 +521,31 @@ def export_csv(
 
 @app.post("/ingest")
 def trigger_ingest():
-    """Re-trigger a fresh parse + rebuild of all sessions/prompts/windows."""
+    """Incremental parse + rebuild: only sessions/windows touched by new events."""
+    if not _INGEST_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ingest already in progress")
     try:
         new_events = parse_all()
-        stats = rebuild_all()
+        stats = incremental_rebuild(new_events)
         return {
             "ok": True,
             "new_events": len(new_events),
             **stats,
         }
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.error("Ingest failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _INGEST_LOCK.release()
 
 
 @app.post("/ingest/force-reparse")
 def trigger_force_reparse():
     """Reset all ingest offsets and re-parse every file from byte 0 (BUG-3 force-reparse)."""
+    if not _INGEST_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Ingest already in progress")
     try:
         new_events = parse_all(force_reparse=True)
         stats = rebuild_all()
@@ -542,9 +554,13 @@ def trigger_force_reparse():
             "new_events": len(new_events),
             **stats,
         }
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.error("Force-reparse failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _INGEST_LOCK.release()
 
 
 # ---------------------------------------------------------------------------
