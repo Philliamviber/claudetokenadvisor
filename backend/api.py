@@ -1175,6 +1175,188 @@ def delete_budget_rule_route(rule_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Cost by Repo / Branch / Task Type (C7, PR13)
+# ---------------------------------------------------------------------------
+
+@app.get("/cost/by-repo")
+def cost_by_repo(days: int = Query(7, ge=1, le=365)):
+    """
+    C7 — Notional cost ranked by repo, newest {days} days.
+
+    Uses events.repo_name (derived from cwd in PR5). Rows sorted cost DESC.
+    All values are notional estimates.
+    """
+    from .classify import get_cost_by_repo  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_repo(conn, days=days)
+        total = sum(r["total_cost"] for r in rows)
+        return {
+            "by_repo": rows,
+            "total_cost": round(total, 6),
+            "days": days,
+            "note": "Notional cost — estimate only.",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/cost/by-branch")
+def cost_by_branch(days: int = Query(7, ge=1, le=365)):
+    """
+    C7 — Notional cost ranked by git branch, newest {days} days.
+
+    Rows sorted cost DESC. All values are notional estimates.
+    """
+    from .classify import get_cost_by_branch  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_branch(conn, days=days)
+        total = sum(r["total_cost"] for r in rows)
+        return {
+            "by_branch": rows,
+            "total_cost": round(total, 6),
+            "days": days,
+            "note": "Notional cost — estimate only.",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/cost/by-task")
+def cost_by_task(days: int = Query(7, ge=1, le=365)):
+    """
+    C7 — Notional cost ranked by inferred task type, newest {days} days.
+
+    Task type is classified per session from branch prefix > prompt keywords.
+    User overrides (set via PUT /sessions/{id}/task-type) always win.
+    Rows sorted cost DESC. All values are notional estimates.
+    """
+    from .classify import get_cost_by_task  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        rows = get_cost_by_task(conn, days=days)
+        total = sum(r["total_cost"] for r in rows)
+        return {
+            "by_task": rows,
+            "total_cost": round(total, 6),
+            "days": days,
+            "note": (
+                "Task type is a heuristic — branch prefix > prompt keywords. "
+                "Override per session via PUT /sessions/{id}/task-type. "
+                "Notional cost — estimate only."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Session task-type override (CTA-018)
+# ---------------------------------------------------------------------------
+
+class TaskTypeOverride(BaseModel):
+    task_type: str
+
+    @field_validator("task_type")
+    @classmethod
+    def validate_task_type(cls, v: str) -> str:
+        from backend.classify import TASK_TYPES  # noqa: PLC0415
+        if v not in TASK_TYPES:
+            raise ValueError(
+                f"task_type must be one of {sorted(TASK_TYPES)}"
+            )
+        return v
+
+
+@app.get("/sessions/{session_id}/task-type")
+def get_session_task_type(session_id: str):
+    """
+    Return the classified task type for a session.
+
+    Shows whether the result comes from a user override, branch prefix, or keywords.
+    Override wins over all heuristics.
+    """
+    from .classify import classify_session  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        # Verify session exists
+        session_row = conn.execute(
+            "SELECT session_id, git_branch FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if session_row is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        # First prompt text for keyword fallback
+        prompt_row = conn.execute(
+            """
+            SELECT user_text FROM prompts
+            WHERE session_id = ? AND user_text IS NOT NULL AND user_text != ''
+            ORDER BY timestamp ASC LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+        prompt_text = prompt_row["user_text"] if prompt_row else None
+
+        result = classify_session(
+            conn,
+            session_id=session_id,
+            branch=session_row["git_branch"],
+            prompt_text=prompt_text,
+        )
+        return {"session_id": session_id, **result}
+    finally:
+        conn.close()
+
+
+@app.put("/sessions/{session_id}/task-type")
+def set_session_task_type(session_id: str, body: TaskTypeOverride):
+    """
+    Set a user override for a session's task type.
+
+    The override persists and wins over all heuristics (branch prefix, keywords).
+    Use DELETE /sessions/{id}/task-type to revert to the heuristic.
+    """
+    from .classify import set_task_override  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        session_row = conn.execute(
+            "SELECT session_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if session_row is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        set_task_override(conn, session_id, body.task_type)
+        conn.commit()
+        return {
+            "session_id": session_id,
+            "task_type": body.task_type,
+            "override_active": True,
+        }
+    finally:
+        conn.close()
+
+
+@app.delete("/sessions/{session_id}/task-type", status_code=204)
+def delete_session_task_type(session_id: str):
+    """Remove user task-type override; reverts to heuristic classification."""
+    from .classify import delete_task_override  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        deleted = delete_task_override(conn, session_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail="No override found for this session",
+            )
+        conn.commit()
+        return Response(status_code=204)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

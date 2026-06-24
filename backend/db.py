@@ -161,6 +161,12 @@ CREATE TABLE IF NOT EXISTS budget_rules (
 );
 
 CREATE INDEX IF NOT EXISTS idx_budget_scope ON budget_rules(scope_type, scope_value);
+
+CREATE TABLE IF NOT EXISTS task_type_overrides (
+    session_id  TEXT PRIMARY KEY,
+    task_type   TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
 """
 
 
