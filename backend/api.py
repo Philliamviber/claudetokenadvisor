@@ -696,6 +696,60 @@ def evaluate_session_advisor(session_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Advisor recommendation feed (PR9)
+# ---------------------------------------------------------------------------
+
+@app.get("/recommendations/feed")
+def get_recommendation_feed(
+    session_id: Optional[str] = Query(None),
+    window_hours: int = Query(24, ge=0),
+    include_acknowledged: bool = Query(False),
+):
+    """
+    C12 — Recommendation feed: newest/most-severe first, deduped by (session_id, type).
+
+    window_hours: look-back window in hours (0 = all time, default 24).
+    Acknowledged items are hidden unless include_acknowledged=true.
+    Each item exposes: id, severity, type, message, reason, evidence, suggested_action,
+    estimated_benefit, session_id, created_at, acknowledged.
+    """
+    from .advisor import get_feed  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        items = get_feed(
+            conn,
+            session_id=session_id,
+            window_hours=window_hours,
+            include_acknowledged=include_acknowledged,
+        )
+        return {
+            "feed": items,
+            "count": len(items),
+            "window_hours": window_hours,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/recommendations/{rec_id}/acknowledge")
+def acknowledge_feed_item(rec_id: int):
+    """
+    Mark a recommendation as acknowledged — hides it from the feed.
+    Returns 404 if the id does not exist.
+    """
+    from .advisor import acknowledge_recommendation  # noqa: PLC0415
+    conn = get_conn()
+    try:
+        updated = acknowledge_recommendation(conn, rec_id)
+        conn.commit()
+        if not updated:
+            raise HTTPException(status_code=404, detail="Recommendation not found")
+        return {"ok": True, "id": rec_id, "acknowledged": True}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: Admin / data minimization
 # ---------------------------------------------------------------------------
 

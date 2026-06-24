@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, TypedDict
 
 
@@ -235,6 +235,60 @@ def acknowledge_recommendation(conn: sqlite3.Connection, rec_id: int) -> bool:
         (rec_id,),
     )
     return cursor.rowcount > 0
+
+
+def get_feed(
+    conn: sqlite3.Connection,
+    session_id: Optional[str] = None,
+    window_hours: int = 24,
+    include_acknowledged: bool = False,
+) -> list[dict]:
+    """
+    Return the recommendation feed: newest/most-severe first, deduped by (session_id, type).
+
+    Dedup: for each (session_id, type) pair only the row with the highest id (most recent)
+    within the time window is a candidate.  If that row is acknowledged it is hidden unless
+    include_acknowledged=True.
+
+    window_hours=0 disables the time filter (return all time).
+    """
+    params: list = []
+    time_filter = ""
+    if window_hours > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
+        time_filter = "AND r.created_at >= ?"
+        params.append(cutoff)
+
+    session_filter = ""
+    if session_id is not None:
+        session_filter = "AND r.session_id = ?"
+        params.append(session_id)
+
+    ack_filter = "" if include_acknowledged else "AND r.acknowledged = 0"
+
+    # CTE: per (session_id, type) keep only the latest row within the window.
+    # COALESCE(session_id, '') so NULL session_ids group together correctly.
+    query = f"""
+        WITH latest AS (
+            SELECT
+                COALESCE(session_id, '') AS sess_key,
+                type,
+                MAX(id) AS max_id
+            FROM recommendations
+            WHERE 1=1 {time_filter}
+            GROUP BY COALESCE(session_id, ''), type
+        )
+        SELECT r.*
+        FROM recommendations r
+        JOIN latest l ON r.id = l.max_id
+        WHERE 1=1 {ack_filter} {session_filter}
+        ORDER BY
+            CASE r.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END ASC,
+            r.created_at DESC,
+            r.id DESC
+    """
+    rows = conn.execute(query, params).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------
