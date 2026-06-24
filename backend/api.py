@@ -11,14 +11,20 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from pydantic import BaseModel, field_validator
 
 from .config import settings, load_pricing
-from .db import get_conn, init_db
+from .db import (
+    get_conn, init_db,
+    create_budget_rule, get_budget_rule, list_budget_rules,
+    update_budget_rule, delete_budget_rule,
+)
 from .parser import parse_all
 from .sessions import rebuild_all, incremental_rebuild
 from .limits import get_caps, all_known_tiers, detect_tier
 from .reviewer import get_cached_review, run_review, MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU
 from .export import export_windows_csv, export_sessions_csv, export_prompts_csv
+from .budgets import VALID_SCOPE_TYPES, evaluate_budget_rules
 
 logger = logging.getLogger(__name__)
 
@@ -1005,6 +1011,165 @@ def purge_raw_json():
         )
         conn.commit()
         return {"ok": True, "rows_purged": result.rowcount}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Budget Rules (C11, PR12)
+# ---------------------------------------------------------------------------
+
+class BudgetRuleCreate(BaseModel):
+    scope_type: str
+    scope_value: Optional[str] = None
+    cap_dollars: float
+    label: Optional[str] = None
+    enabled: bool = True
+
+    @field_validator("scope_type")
+    @classmethod
+    def validate_scope_type(cls, v: str) -> str:
+        if v not in VALID_SCOPE_TYPES:
+            raise ValueError(
+                f"scope_type must be one of {sorted(VALID_SCOPE_TYPES)}"
+            )
+        return v
+
+    @field_validator("cap_dollars")
+    @classmethod
+    def validate_cap(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("cap_dollars must be positive")
+        return v
+
+
+class BudgetRuleUpdate(BaseModel):
+    scope_type: Optional[str] = None
+    scope_value: Optional[str] = None
+    cap_dollars: Optional[float] = None
+    label: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+@app.get("/budget-rules")
+def list_budget_rules_route():
+    """C11 — List all budget rules (enabled and disabled)."""
+    conn = get_conn()
+    try:
+        return {
+            "budget_rules": list_budget_rules(conn),
+            "note": (
+                "ClaudeTokenAdvisor advises only — "
+                "it cannot enforce a stop on a live Claude Code run."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/budget-rules", status_code=201)
+def create_budget_rule_route(body: BudgetRuleCreate):
+    """
+    C11 — Create a budget rule.
+
+    scope_type: 'session' | 'repo_daily' | 'repo_weekly' | 'automation_run'
+    scope_value: repo name or session_id; null applies the cap to all.
+    cap_dollars: soft cap in notional USD (positive).
+
+    ClaudeTokenAdvisor advises only — it cannot enforce a stop on a live run.
+    """
+    conn = get_conn()
+    try:
+        rule_id = create_budget_rule(
+            conn,
+            scope_type=body.scope_type,
+            scope_value=body.scope_value,
+            cap_dollars=body.cap_dollars,
+            label=body.label,
+            enabled=body.enabled,
+        )
+        conn.commit()
+        return {"budget_rule": get_budget_rule(conn, rule_id)}
+    finally:
+        conn.close()
+
+
+@app.get("/budget-rules/status")
+def get_budget_rules_status(emit_recommendations: bool = Query(True)):
+    """
+    C11 — Compute budget status for all enabled rules against current spend.
+
+    Each over-budget rule emits one advisory recommendation to the feed,
+    deduped by rule id (at most one active feed item per rule per window).
+
+    ClaudeTokenAdvisor advises only — it cannot enforce a stop on a live
+    Claude Code run. Notional spend values are estimates.
+    """
+    conn = get_conn()
+    try:
+        results = evaluate_budget_rules(conn, emit_recommendations=emit_recommendations)
+        if emit_recommendations:
+            conn.commit()
+        return {
+            "results": results,
+            "count": len(results),
+            "note": (
+                "Notional spend values are estimates. "
+                "ClaudeTokenAdvisor advises only — "
+                "it cannot enforce a stop on a live Claude Code run."
+            ),
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/budget-rules/{rule_id}")
+def get_budget_rule_route(rule_id: int):
+    """C11 — Get a single budget rule by id."""
+    conn = get_conn()
+    try:
+        rule = get_budget_rule(conn, rule_id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="Budget rule not found")
+        return {"budget_rule": rule}
+    finally:
+        conn.close()
+
+
+@app.put("/budget-rules/{rule_id}")
+def update_budget_rule_route(rule_id: int, body: BudgetRuleUpdate):
+    """C11 — Update editable fields on a budget rule."""
+    conn = get_conn()
+    try:
+        updates = body.model_dump(exclude_none=True)
+        if not updates:
+            raise HTTPException(status_code=422, detail="No fields to update")
+        if "scope_type" in updates and updates["scope_type"] not in VALID_SCOPE_TYPES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"scope_type must be one of {sorted(VALID_SCOPE_TYPES)}",
+            )
+        if "cap_dollars" in updates and updates["cap_dollars"] <= 0:
+            raise HTTPException(status_code=422, detail="cap_dollars must be positive")
+        updated = update_budget_rule(conn, rule_id, **updates)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Budget rule not found")
+        conn.commit()
+        return {"budget_rule": get_budget_rule(conn, rule_id)}
+    finally:
+        conn.close()
+
+
+@app.delete("/budget-rules/{rule_id}", status_code=204)
+def delete_budget_rule_route(rule_id: int):
+    """C11 — Delete a budget rule by id."""
+    conn = get_conn()
+    try:
+        deleted = delete_budget_rule(conn, rule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Budget rule not found")
+        conn.commit()
+        return Response(status_code=204)
     finally:
         conn.close()
 

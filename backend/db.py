@@ -4,6 +4,7 @@ All upserts are keyed on uuid/requestId so re-ingest never double-counts.
 """
 import sqlite3
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from .config import DB_PATH
@@ -147,6 +148,19 @@ CREATE TABLE IF NOT EXISTS recommendations (
 CREATE INDEX IF NOT EXISTS idx_recs_session  ON recommendations(session_id);
 CREATE INDEX IF NOT EXISTS idx_recs_severity ON recommendations(severity);
 CREATE INDEX IF NOT EXISTS idx_recs_ack      ON recommendations(acknowledged);
+
+CREATE TABLE IF NOT EXISTS budget_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type  TEXT NOT NULL,   -- 'session' | 'repo_daily' | 'repo_weekly' | 'automation_run'
+    scope_value TEXT,            -- repo name or session_id; NULL means all
+    cap_dollars REAL NOT NULL,
+    label       TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_scope ON budget_rules(scope_type, scope_value);
 """
 
 
@@ -362,3 +376,65 @@ def reset_ingest_state(conn: sqlite3.Connection, file_path: Optional[str] = None
         conn.execute("DELETE FROM ingest_state WHERE file_path = ?", (file_path,))
     else:
         conn.execute("DELETE FROM ingest_state")
+
+
+# ---------------------------------------------------------------------------
+# Budget Rules CRUD (C11, PR12)
+# ---------------------------------------------------------------------------
+
+def create_budget_rule(
+    conn: sqlite3.Connection,
+    scope_type: str,
+    scope_value: Optional[str],
+    cap_dollars: float,
+    label: Optional[str] = None,
+    enabled: bool = True,
+) -> int:
+    """Insert a new budget rule; returns the new row id."""
+    now = datetime.now(timezone.utc).isoformat()
+    cursor = conn.execute(
+        """
+        INSERT INTO budget_rules (scope_type, scope_value, cap_dollars, label, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (scope_type, scope_value, cap_dollars, label, int(enabled), now, now),
+    )
+    return cursor.lastrowid  # type: ignore[return-value]
+
+
+def get_budget_rule(conn: sqlite3.Connection, rule_id: int) -> Optional[dict]:
+    """Return a budget rule dict by id, or None if not found."""
+    row = conn.execute("SELECT * FROM budget_rules WHERE id = ?", (rule_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_budget_rules(conn: sqlite3.Connection) -> list[dict]:
+    """Return all budget rules ordered by id."""
+    rows = conn.execute("SELECT * FROM budget_rules ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_budget_rule(conn: sqlite3.Connection, rule_id: int, **kwargs) -> bool:
+    """
+    Update editable fields on a budget rule.
+    Allowed fields: scope_type, scope_value, cap_dollars, label, enabled.
+    Returns True if a row was updated.
+    """
+    allowed = {"scope_type", "scope_value", "cap_dollars", "label", "enabled"}
+    updates = {k: v for k, v in kwargs.items() if k in allowed}
+    if not updates:
+        return False
+    updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [rule_id]
+    cursor = conn.execute(
+        f"UPDATE budget_rules SET {set_clause} WHERE id = ?",  # noqa: S608
+        values,
+    )
+    return cursor.rowcount > 0
+
+
+def delete_budget_rule(conn: sqlite3.Connection, rule_id: int) -> bool:
+    """Delete a budget rule by id. Returns True if a row was deleted."""
+    cursor = conn.execute("DELETE FROM budget_rules WHERE id = ?", (rule_id,))
+    return cursor.rowcount > 0

@@ -256,7 +256,7 @@ def get_feed(
     time_filter = ""
     if window_hours > 0:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
-        time_filter = "AND r.created_at >= ?"
+        time_filter = "AND created_at >= ?"  # unqualified: r alias not in scope inside CTE
         params.append(cutoff)
 
     session_filter = ""
