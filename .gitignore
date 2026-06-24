@@ -3,6 +3,8 @@ advisor.db
 *.db-journal
 *.db-wal
 *.db-shm
+*.bak
+advisor.db.*
 
 # Python
 __pycache__/
