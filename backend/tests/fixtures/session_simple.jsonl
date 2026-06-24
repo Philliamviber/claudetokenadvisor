@@ -1,0 +1,4 @@
+{"type":"user","uuid":"user-turn-001","sessionId":"sess-simple-01","timestamp":"2026-06-01T10:00:00Z","message":{"content":"What is the capital of France?"},"version":"1.0.0","cwd":"/home/user/project","gitBranch":"main"}
+{"type":"assistant","uuid":"asst-turn-001","requestId":"req-001","sessionId":"sess-simple-01","timestamp":"2026-06-01T10:00:01Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":12,"output_tokens":8,"cache_read_input_tokens":0,"cache_creation":{}}},"version":"1.0.0"}
+{"type":"user","uuid":"user-turn-002","sessionId":"sess-simple-01","timestamp":"2026-06-01T10:00:05Z","message":{"content":"And Germany?"},"version":"1.0.0"}
+{"type":"assistant","uuid":"asst-turn-002","requestId":"req-002","sessionId":"sess-simple-01","timestamp":"2026-06-01T10:00:06Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":20,"output_tokens":6,"cache_read_input_tokens":0,"cache_creation":{}}},"version":"1.0.0"}

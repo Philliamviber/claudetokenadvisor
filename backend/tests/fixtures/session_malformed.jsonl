@@ -1,0 +1,6 @@
+{"type":"assistant","uuid":"asst-good-001","sessionId":"sess-bad-01","timestamp":"2026-06-03T08:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation":{}}}}
+this is not json at all
+{"type":"unknown_type","uuid":"some-uuid","sessionId":"sess-bad-01","timestamp":"2026-06-03T08:00:02Z"}
+{"type":"user","sessionId":"sess-bad-01","timestamp":"2026-06-03T08:00:03Z","message":{"content":"No uuid here — should be skipped."}}
+{"type":"summary","uuid":"summary-001","sessionId":"sess-bad-01","timestamp":"2026-06-03T08:00:04Z","message":{}}
+
