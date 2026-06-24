@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 WINDOW_DURATION = timedelta(hours=5)
 WINDOW_GAP_THRESHOLD = timedelta(hours=5)  # no activity for 5h → new window
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
 
 def _parse_ts(ts: str) -> Optional[datetime]:
     if not ts:
@@ -25,6 +27,11 @@ def _parse_ts(ts: str) -> Optional[datetime]:
         return datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _ts_key(ts_str: str) -> datetime:
+    """Sort key: parsed UTC datetime, falling back to epoch for unparseable strings."""
+    return _parse_ts(ts_str) or _EPOCH
 
 
 def _sum_tokens(events: list[dict]) -> dict:
@@ -57,11 +64,7 @@ def build_prompts(events: list[dict]) -> list[dict]:
     A prompt = one user event + all subsequent assistant events until the next user event.
     Subagent events (is_sidechain=1) are included in rollups.
     """
-    # Sort by timestamp
-    sorted_events = sorted(
-        events,
-        key=lambda e: e.get("timestamp", ""),
-    )
+    sorted_events = sorted(events, key=lambda e: _ts_key(e.get("timestamp", "")))
 
     prompts = []
     i = 0
@@ -127,7 +130,7 @@ def assign_windows(prompts: list[dict]) -> list[dict]:
     if not prompts:
         return []
 
-    sorted_prompts = sorted(prompts, key=lambda p: p.get("timestamp", ""))
+    sorted_prompts = sorted(prompts, key=lambda p: _ts_key(p.get("timestamp", "")))
 
     windows: list[dict] = []
     current_window_start: Optional[datetime] = None
@@ -193,7 +196,7 @@ def build_cc_sessions(events: list[dict]) -> list[dict]:
 
     sessions = []
     for sid, evs in by_session.items():
-        sorted_evs = sorted(evs, key=lambda e: e.get("timestamp", ""))
+        sorted_evs = sorted(evs, key=lambda e: _ts_key(e.get("timestamp", "")))
         totals, cost, _ = _sum_tokens(
             [e for e in sorted_evs if e["event_type"] == "assistant"]
         )

@@ -6,15 +6,36 @@ Append-aware: tracks file offsets in ingest_state table.
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 from .config import settings
 from .pricing import compute_turn_cost_from_usage
-from .db import get_conn, init_db, upsert_event, get_ingest_state, set_ingest_state
+from .db import get_conn, init_db, upsert_event, get_ingest_state, set_ingest_state, reset_ingest_state
 
 logger = logging.getLogger(__name__)
 
 MAX_USER_TEXT = 10_000  # chars to store in DB (privacy: truncate, don't skip)
+
+
+def _normalize_timestamp(ts: str) -> str:
+    """Return any ISO-8601 UTC timestamp as 'YYYY-MM-DDTHH:MM:SS.ffffff+00:00'.
+
+    Canonicalises Z suffix, +00:00 offset, and varying fractional-second digits so
+    that lexicographic string comparison equals chronological order everywhere.
+    Returns the original string unchanged if parsing fails.
+    """
+    if not ts:
+        return ts
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime('%Y-%m-%dT%H:%M:%S.%f+00:00')
+    except ValueError:
+        return ts
 
 
 def _extract_user_text(content) -> str:
@@ -81,8 +102,8 @@ def _parse_line(line: str, file_path: str) -> dict | None:
         "session_id": obj.get("sessionId", ""),
         "file_path": file_path,
         "event_type": event_type,
-        "timestamp": obj.get("timestamp", ""),
         "model": model,
+        "timestamp": _normalize_timestamp(obj.get("timestamp", "")),
         "is_sidechain": 1 if obj.get("isSidechain") else 0,
         "cwd": obj.get("cwd"),
         "git_branch": obj.get("gitBranch"),
@@ -132,23 +153,29 @@ def parse_file(file_path: Path, conn) -> list[dict]:
         return []
 
     events = []
+    # Only advance the offset past newline-terminated lines so a partial write
+    # at EOF is re-read on the next ingest once the line is completed (BUG-4).
+    last_complete_pos = last_offset
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             f.seek(last_offset)
             while True:
-                pos = f.tell()
                 line = f.readline()
                 if not line:
                     break
-                parsed = _parse_line(line, fpath_str)
-                if parsed:
-                    events.append(parsed)
-            new_offset = f.tell()
+                if line.endswith('\n'):
+                    parsed = _parse_line(line, fpath_str)
+                    if parsed:
+                        events.append(parsed)
+                    last_complete_pos = f.tell()
+                # partial line (no trailing \n): leave last_complete_pos unchanged
     except OSError as e:
         logger.error("Cannot read %s: %s", file_path, e)
         return []
 
-    if events:
+    new_offset = last_complete_pos
+
+    if new_offset > last_offset:
         for ev in events:
             try:
                 upsert_event(conn, ev)
@@ -156,20 +183,26 @@ def parse_file(file_path: Path, conn) -> list[dict]:
                 logger.warning("Failed to upsert event %s: %s", ev.get("uuid"), e)
         set_ingest_state(conn, fpath_str, new_offset, mtime)
         conn.commit()
-        logger.info("Parsed %d events from %s", len(events), file_path.name)
+        if events:
+            logger.info("Parsed %d events from %s", len(events), file_path.name)
 
     return events
 
 
-def parse_all() -> list[dict]:
+def parse_all(force_reparse: bool = False) -> list[dict]:
     """
     Full scan: walk all JSONL files, parse new lines, return all new events.
-    This is the main entry point called by POST /ingest.
+    Pass force_reparse=True to reset all ingest offsets and re-read from the
+    beginning of every file (BUG-3 force-reparse path).
     """
     init_db()
     conn = get_conn()
     all_events = []
     try:
+        if force_reparse:
+            reset_ingest_state(conn)
+            conn.commit()
+            logger.info("Ingest state reset — full re-parse from scratch")
         projects_dir = settings.projects_dir
         files = list(_iter_jsonl_files(projects_dir))
         logger.info("Found %d JSONL files to scan", len(files))

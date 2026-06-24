@@ -160,8 +160,27 @@ def upsert_event(conn: sqlite3.Connection, event: dict):
             :notional_cost, :user_text, :raw_json
         )
         ON CONFLICT(uuid) DO UPDATE SET
+            request_id = excluded.request_id,
+            session_id = excluded.session_id,
+            file_path = excluded.file_path,
+            event_type = excluded.event_type,
+            timestamp = excluded.timestamp,
+            model = excluded.model,
+            is_sidechain = excluded.is_sidechain,
+            cwd = excluded.cwd,
+            git_branch = excluded.git_branch,
+            version = excluded.version,
+            entrypoint = excluded.entrypoint,
+            user_type = excluded.user_type,
+            parent_uuid = excluded.parent_uuid,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            cache_read_input_tokens = excluded.cache_read_input_tokens,
+            cache_write_5m_tokens = excluded.cache_write_5m_tokens,
+            cache_write_1h_tokens = excluded.cache_write_1h_tokens,
             notional_cost = excluded.notional_cost,
-            model = excluded.model
+            user_text = excluded.user_text,
+            raw_json = excluded.raw_json
         """,
         event,
     )
@@ -275,3 +294,11 @@ def set_ingest_state(conn: sqlite3.Connection, file_path: str, offset: int, mtim
         """,
         (file_path, offset, mtime),
     )
+
+
+def reset_ingest_state(conn: sqlite3.Connection, file_path: Optional[str] = None):
+    """Delete ingest state for one file (or all files) so the next parse re-reads from byte 0."""
+    if file_path is not None:
+        conn.execute("DELETE FROM ingest_state WHERE file_path = ?", (file_path,))
+    else:
+        conn.execute("DELETE FROM ingest_state")

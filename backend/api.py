@@ -531,6 +531,22 @@ def trigger_ingest():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/ingest/force-reparse")
+def trigger_force_reparse():
+    """Reset all ingest offsets and re-parse every file from byte 0 (BUG-3 force-reparse)."""
+    try:
+        new_events = parse_all(force_reparse=True)
+        stats = rebuild_all()
+        return {
+            "ok": True,
+            "new_events": len(new_events),
+            **stats,
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.error("Force-reparse failed: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
