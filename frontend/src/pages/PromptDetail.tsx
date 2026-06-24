@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { getPrompt, reviewPrompt } from '../api';
-import type { PromptDetail, Review } from '../api';
+import { getPrompt, reviewPrompt, getPromptFanout } from '../api';
+import type { PromptDetail, Review, PromptFanout, FanoutTreeNode } from '../api';
 import { fmtTokens, fmtCost, fmtDate, scoreBadgeClass } from '../utils';
 
 export default function PromptDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [detail, setDetail] = useState<PromptDetail | null>(null);
+  const [fanout, setFanout] = useState<PromptFanout | null>(null);
   const [loading, setLoading] = useState(true);
   const [reviewing, setReviewing] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
@@ -16,8 +17,11 @@ export default function PromptDetailPage() {
   const load = () => {
     if (!id) return;
     setLoading(true);
-    getPrompt(id)
-      .then(setDetail)
+    Promise.all([
+      getPrompt(id),
+      getPromptFanout(id).catch(() => null),
+    ])
+      .then(([d, f]) => { setDetail(d); setFanout(f); })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));
   };
@@ -44,6 +48,7 @@ export default function PromptDetailPage() {
   if (!detail) return null;
 
   const { prompt, turns, cost_breakdown, review } = detail;
+  const hasFanout = fanout?.has_subagents;
   const text = prompt.user_text ?? '';
   const previewLen = 800;
   const showToggle = text.length > previewLen;
@@ -55,6 +60,13 @@ export default function PromptDetailPage() {
       <p className="text-sm mb-6" style={{ color: 'var(--text-muted)' }}>
         {fmtDate(prompt.timestamp)} · {prompt.model ?? 'unknown model'}
       </p>
+
+      {/* Fan-out panel — full width, only shown when subagents present */}
+      {hasFanout && fanout && (
+        <div className="mb-6">
+          <FanoutPanel fanout={fanout} />
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* LEFT PANEL */}
@@ -233,6 +245,158 @@ function Section({ title, items, color }: { title: string; items: string[]; colo
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+// ── Fan-out Panel (PR14) ───────────────────────────────────────────────────
+
+function FanoutPanel({ fanout }: { fanout: PromptFanout }) {
+  const [treeOpen, setTreeOpen] = useState(false);
+
+  const multiplierColor =
+    fanout.multiplier === null ? 'var(--text-muted)'
+    : fanout.multiplier >= 3.0 ? '#ef4444'
+    : fanout.multiplier >= 2.0 ? '#f59e0b'
+    : '#10b981';
+
+  const warningBg = (level: 'medium' | 'high') =>
+    level === 'high' ? '#fee2e2' : '#fef3c7';
+  const warningColor = (level: 'medium' | 'high') =>
+    level === 'high' ? '#991b1b' : '#92400e';
+
+  return (
+    <Card title="Subagent Fan-out">
+      {/* Warnings */}
+      {fanout.warnings.map((w, i) => (
+        <div key={i} className="mb-3 text-xs px-3 py-2 rounded"
+          style={{ background: warningBg(w.level), color: warningColor(w.level) }}>
+          {w.level === 'high' ? '⚠ ' : 'ℹ '}{w.message}
+        </div>
+      ))}
+
+      {/* Summary row */}
+      <div className="flex flex-wrap gap-6 mb-4">
+        <div className="text-center">
+          <div className="text-2xl font-bold" style={{ color: multiplierColor }}>
+            {fanout.multiplier != null ? `${fanout.multiplier.toFixed(2)}×` : 'n/a'}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>multiplier</div>
+        </div>
+        <div className="text-center">
+          <div className="text-2xl font-bold" style={{ color: 'var(--text)' }}>
+            {fanout.fanout_count}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>subagents</div>
+        </div>
+        <div className="text-center">
+          <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>
+            {fmtCost(fanout.total_cost)}
+          </div>
+          <div className="text-xs" style={{ color: 'var(--text-muted)' }}>total</div>
+        </div>
+        <div className="text-center">
+          <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>
+            {fmtCost(fanout.parent_only_cost)}
+          </div>
+          <div className="text-xs" style={{ color: 'var(--text-muted)' }}>parent only</div>
+        </div>
+        <div className="text-center">
+          <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>
+            {fmtCost(fanout.subagent_total_cost)}
+          </div>
+          <div className="text-xs" style={{ color: 'var(--text-muted)' }}>subagent total</div>
+        </div>
+      </div>
+
+      {/* Per-subagent cost bars */}
+      {fanout.per_subagent.length > 0 && (
+        <div className="mb-4">
+          <div className="text-xs font-semibold mb-2" style={{ color: 'var(--text-muted)' }}>
+            PER-SUBAGENT COST
+          </div>
+          <div className="space-y-2">
+            {fanout.per_subagent.map(s => (
+              <div key={s.sub_session_id}>
+                <div className="flex justify-between text-xs mb-0.5">
+                  <span style={{ color: 'var(--text)' }}>{s.label}</span>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {fmtCost(s.notional_cost)} · {s.cost_pct.toFixed(1)}% ·
+                    {' '}{fmtTokens(s.input_tokens + s.output_tokens)} tok · {s.turn_count} turn{s.turn_count !== 1 ? 's' : ''}
+                  </span>
+                </div>
+                <div className="rounded-full h-2" style={{ background: 'var(--border)' }}>
+                  <div
+                    className="h-2 rounded-full"
+                    style={{ width: `${Math.min(s.cost_pct, 100)}%`, background: 'var(--accent)' }}
+                  />
+                </div>
+              </div>
+            ))}
+            {/* Parent-only bar */}
+            {fanout.total_cost > 0 && (
+              <div>
+                <div className="flex justify-between text-xs mb-0.5">
+                  <span style={{ color: 'var(--text-muted)' }}>Parent (direct)</span>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {fmtCost(fanout.parent_only_cost)} · {fanout.total_cost > 0
+                      ? (fanout.parent_only_cost / fanout.total_cost * 100).toFixed(1)
+                      : '0'}%
+                  </span>
+                </div>
+                <div className="rounded-full h-2" style={{ background: 'var(--border)' }}>
+                  <div
+                    className="h-2 rounded-full"
+                    style={{
+                      width: `${Math.min(fanout.parent_only_cost / fanout.total_cost * 100, 100)}%`,
+                      background: '#94a3b8',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Fan-out tree (collapsible) */}
+      {fanout.tree.children && fanout.tree.children.length > 0 && (
+        <div>
+          <button
+            onClick={() => setTreeOpen(o => !o)}
+            className="text-xs font-medium"
+            style={{ color: 'var(--accent)' }}
+          >
+            {treeOpen ? 'Hide tree ↑' : 'Show fan-out tree ↓'}
+          </button>
+          {treeOpen && (
+            <div className="mt-2 pl-2 border-l-2" style={{ borderColor: 'var(--border)' }}>
+              <FanoutTreeView node={fanout.tree} depth={0} />
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function FanoutTreeView({ node, depth }: { node: FanoutTreeNode; depth: number }) {
+  const indent = depth * 16;
+  return (
+    <div style={{ paddingLeft: indent }}>
+      <div className="flex items-center gap-2 py-1 text-xs">
+        <span style={{ color: depth === 0 ? 'var(--text)' : 'var(--accent)' }}>
+          {depth === 0 ? '◈' : '└─'} {node.label}
+        </span>
+        <span style={{ color: 'var(--text-muted)' }}>
+          {fmtCost(node.notional_cost)}
+          {node.cost_pct != null ? ` · ${node.cost_pct.toFixed(1)}%` : ''}
+          {node.turn_count != null ? ` · ${node.turn_count} turn${node.turn_count !== 1 ? 's' : ''}` : ''}
+        </span>
+      </div>
+      {node.children?.map(child => (
+        <FanoutTreeView key={child.id} node={child} depth={depth + 1} />
+      ))}
     </div>
   );
 }

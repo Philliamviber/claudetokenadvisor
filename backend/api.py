@@ -244,6 +244,162 @@ def _build_cost_breakdown(prompt: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Routes: PR14 — Subagent multiplier / fan-out analytics
+# ---------------------------------------------------------------------------
+
+# Multiplier thresholds for warnings
+_MULTIPLIER_WARN = 2.0
+_MULTIPLIER_HIGH = 3.0
+_FANOUT_WARN = 5
+_FANOUT_HIGH = 10
+
+import re as _re
+_AGENT_LABEL_RE = _re.compile(r'agent-(\d+)', _re.IGNORECASE)
+
+
+def _agent_label(file_path: str) -> str:
+    """Extract 'Agent N' label from a subagent file path."""
+    m = _AGENT_LABEL_RE.search(file_path or "")
+    return f"Agent {m.group(1)}" if m else "Subagent"
+
+
+@app.get("/prompts/{prompt_uuid}/fanout")
+def get_prompt_fanout(prompt_uuid: str):
+    """
+    PR14: subagent multiplier, fan-out count, per-subagent cost bars, fan-out tree.
+
+    multiplier = total_cost / parent_only_cost  (parent_only = total - subagent portion)
+    Returns warnings when multiplier or fan-out exceed advisory thresholds.
+    """
+    conn = get_conn()
+    try:
+        prompt_row = conn.execute(
+            "SELECT * FROM prompts WHERE prompt_uuid = ?", (prompt_uuid,)
+        ).fetchone()
+        if not prompt_row:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+
+        prompt = _row_to_dict(prompt_row)
+        session_id = prompt["session_id"]
+
+        # Prompt time-window end: next user event (or far future)
+        next_user = conn.execute(
+            """
+            SELECT timestamp FROM events
+            WHERE session_id = ? AND event_type = 'user' AND timestamp > ?
+            ORDER BY timestamp ASC LIMIT 1
+            """,
+            (session_id, prompt["timestamp"]),
+        ).fetchone()
+        next_ts = next_user["timestamp"] if next_user else "9999-12-31"
+
+        # Sidechain events whose file_path contains the parent session_id UUID
+        # (subagent path: .../<parent-uuid>/subagents/agent-N.jsonl)
+        like_pattern = f"%{session_id}%"
+        sub_rows = conn.execute(
+            """
+            SELECT
+                session_id  AS sub_session_id,
+                file_path,
+                SUM(input_tokens)                   AS input_tokens,
+                SUM(output_tokens)                  AS output_tokens,
+                SUM(COALESCE(notional_cost, 0.0))   AS notional_cost,
+                COUNT(*)                            AS turn_count
+            FROM events
+            WHERE is_sidechain = 1
+              AND event_type   = 'assistant'
+              AND file_path    LIKE ?
+              AND timestamp   >= ?
+              AND timestamp    < ?
+            GROUP BY session_id
+            ORDER BY notional_cost DESC
+            """,
+            (like_pattern, prompt["timestamp"], next_ts),
+        ).fetchall()
+
+        per_subagent = [dict(r) for r in sub_rows]
+        for s in per_subagent:
+            s["label"] = _agent_label(s.get("file_path", ""))
+
+        # Cost accounting
+        total_cost: float = prompt.get("notional_cost") or 0.0
+        subagent_total_cost: float = sum(s["notional_cost"] for s in per_subagent)
+        parent_only_cost: float = total_cost - subagent_total_cost
+
+        if parent_only_cost > 0:
+            multiplier = round(total_cost / parent_only_cost, 4)
+        elif total_cost > 0:
+            multiplier = None  # all cost is subagent — undefined parent baseline
+        else:
+            multiplier = 1.0   # no-cost prompt → no amplification
+
+        # Cost percentages for bars
+        for s in per_subagent:
+            s["cost_pct"] = round(s["notional_cost"] / total_cost * 100, 1) if total_cost > 0 else 0.0
+
+        fanout_count: int = prompt.get("subagent_fanout", 0) or 0
+
+        # Fan-out tree
+        tree = {
+            "id": session_id,
+            "label": "Parent",
+            "notional_cost": round(total_cost, 6),
+            "parent_only_cost": round(parent_only_cost, 6),
+            "children": [
+                {
+                    "id": s["sub_session_id"],
+                    "label": s["label"],
+                    "notional_cost": round(s["notional_cost"], 6),
+                    "input_tokens": s["input_tokens"],
+                    "output_tokens": s["output_tokens"],
+                    "turn_count": s["turn_count"],
+                    "cost_pct": s["cost_pct"],
+                }
+                for s in per_subagent
+            ],
+        }
+
+        # Warnings
+        warnings = []
+        if multiplier is not None:
+            if multiplier >= _MULTIPLIER_HIGH:
+                warnings.append({
+                    "level": "high",
+                    "message": f"Subagents multiplied cost {multiplier:.1f}× — consider reducing agent fan-out.",
+                })
+            elif multiplier >= _MULTIPLIER_WARN:
+                warnings.append({
+                    "level": "medium",
+                    "message": f"Subagents multiplied cost {multiplier:.1f}× — monitor agent spending.",
+                })
+        if fanout_count >= _FANOUT_HIGH:
+            warnings.append({
+                "level": "high",
+                "message": f"High fan-out ({fanout_count} subagents) — significant parallelism cost.",
+            })
+        elif fanout_count >= _FANOUT_WARN:
+            warnings.append({
+                "level": "medium",
+                "message": f"Fan-out of {fanout_count} subagents detected.",
+            })
+
+        return {
+            "prompt_uuid": prompt_uuid,
+            "has_subagents": bool(prompt.get("has_subagents")),
+            "fanout_count": fanout_count,
+            "total_cost": round(total_cost, 6),
+            "parent_only_cost": round(parent_only_cost, 6),
+            "subagent_total_cost": round(subagent_total_cost, 6),
+            "multiplier": multiplier,
+            "per_subagent": per_subagent,
+            "tree": tree,
+            "warnings": warnings,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: AI Review
 # ---------------------------------------------------------------------------
 

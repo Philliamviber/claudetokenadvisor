@@ -54,6 +54,47 @@ export interface Prompt {
   review_score?: number | null;
 }
 
+export interface FanoutSubagent {
+  sub_session_id: string;
+  file_path: string;
+  label: string;
+  input_tokens: number;
+  output_tokens: number;
+  notional_cost: number;
+  turn_count: number;
+  cost_pct: number;
+}
+
+export interface FanoutTreeNode {
+  id: string;
+  label: string;
+  notional_cost: number;
+  parent_only_cost?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  turn_count?: number;
+  cost_pct?: number;
+  children?: FanoutTreeNode[];
+}
+
+export interface FanoutWarning {
+  level: 'medium' | 'high';
+  message: string;
+}
+
+export interface PromptFanout {
+  prompt_uuid: string;
+  has_subagents: boolean;
+  fanout_count: number;
+  total_cost: number;
+  parent_only_cost: number;
+  subagent_total_cost: number;
+  multiplier: number | null;
+  per_subagent: FanoutSubagent[];
+  tree: FanoutTreeNode;
+  warnings: FanoutWarning[];
+}
+
 export interface Review {
   score: number;
   verdict: string;
@@ -167,3 +208,5 @@ export const getSettings = () => api.get<AppSettings>('/settings').then(r => r.d
 export const updateSettings = (data: Partial<AppSettings> & { anthropic_api_key?: string }) =>
   api.put<AppSettings>('/settings', data).then(r => r.data);
 export const triggerIngest = () => api.post('/ingest').then(r => r.data);
+export const getPromptFanout = (id: string) =>
+  api.get<PromptFanout>(`/prompts/${id}/fanout`).then(r => r.data);
