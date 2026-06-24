@@ -5,6 +5,7 @@ const links = [
   { to: '/sessions', label: 'Sessions' },
   { to: '/prompts', label: 'Prompts' },
   { to: '/stats', label: 'Stats' },
+  { to: '/advisor', label: 'Advisor' },
   { to: '/settings', label: 'Settings' },
 ];
 

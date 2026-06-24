@@ -210,3 +210,140 @@ export const updateSettings = (data: Partial<AppSettings> & { anthropic_api_key?
 export const triggerIngest = () => api.post('/ingest').then(r => r.data);
 export const getPromptFanout = (id: string) =>
   api.get<PromptFanout>(`/prompts/${id}/fanout`).then(r => r.data);
+
+// ── Recommendation feed ────────────────────────────────────────────────────
+
+export interface Recommendation {
+  id: number;
+  severity: 'info' | 'warning' | 'critical';
+  type: string;
+  message: string;
+  reason: string;
+  evidence: string; // JSON string
+  suggested_action: string;
+  estimated_benefit: string | null;
+  session_id: string | null;
+  created_at: string;
+  acknowledged: number;
+}
+
+export interface RecommendationFeedResponse {
+  feed: Recommendation[];
+  count: number;
+  window_hours: number;
+}
+
+export const getRecommendationFeed = (params?: {
+  window_hours?: number;
+  session_id?: string;
+  include_acknowledged?: boolean;
+}) =>
+  api
+    .get<RecommendationFeedResponse>('/recommendations/feed', { params })
+    .then(r => r.data);
+
+export const acknowledgeRecommendation = (id: number) =>
+  api.post<{ ok: boolean; id: number; acknowledged: boolean }>(
+    `/recommendations/${id}/acknowledge`,
+  ).then(r => r.data);
+
+// ── Weekly forecast ────────────────────────────────────────────────────────
+
+export interface WeeklyForecastModel {
+  model: string;
+  weekly_tokens: number;
+  weekly_cap: number | null;
+  weekly_pct: number | null;
+  rate_per_hour: number;
+  projected_total_tokens: number;
+  projected_pct: number | null;
+  time_to_50pct: string | null;
+  time_to_80pct: string | null;
+  time_to_90pct: string | null;
+  time_to_100pct: string | null;
+}
+
+export interface WeeklyForecast {
+  caps_known: boolean;
+  hours_to_reset: number;
+  reset_at: string;
+  by_model: WeeklyForecastModel[];
+  aggregate: {
+    weekly_tokens: number;
+    rate_per_hour: number;
+    projected_total_tokens: number;
+  };
+  worst_projected_pct: number | null;
+  severity: 'ok' | 'info' | 'warning' | 'critical';
+  advice: string;
+}
+
+export const getWeeklyForecast = (emit_recommendations = false) =>
+  api
+    .get<WeeklyForecast>('/forecast/weekly', {
+      params: { emit_recommendations },
+    })
+    .then(r => r.data);
+
+// ── Cost aggregates ────────────────────────────────────────────────────────
+
+export interface CostByTaskRow {
+  task_type: string;
+  total_cost: number;
+  session_count: number;
+}
+
+export interface CostByTaskResponse {
+  by_task: CostByTaskRow[];
+  total_cost: number;
+  days: number;
+  note: string;
+}
+
+export const getCostByTask = (days = 7) =>
+  api.get<CostByTaskResponse>('/cost/by-task', { params: { days } }).then(r => r.data);
+
+export interface CostByRepoRow {
+  repo_name: string;
+  total_cost: number;
+  session_count: number;
+}
+
+export interface CostByRepoResponse {
+  by_repo: CostByRepoRow[];
+  total_cost: number;
+  days: number;
+  note: string;
+}
+
+export const getCostByRepo = (days = 7) =>
+  api.get<CostByRepoResponse>('/cost/by-repo', { params: { days } }).then(r => r.data);
+
+export interface AgentRankingRow {
+  rank: number;
+  session_id: string;
+  label: string;
+  total_cost: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  turn_count: number;
+  roi: number | null;
+}
+
+export interface AgentRankingAggregate {
+  total_sessions: number;
+  total_cost: number;
+  total_tokens: number;
+  avg_cost_per_session: number;
+}
+
+export interface AgentRankingResponse {
+  ranking: AgentRankingRow[];
+  aggregate: AgentRankingAggregate;
+  days: number;
+  note: string;
+}
+
+export const getAgentsRanking = (days = 7) =>
+  api.get<AgentRankingResponse>('/agents/ranking', { params: { days } }).then(r => r.data);

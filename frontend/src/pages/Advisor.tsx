@@ -1,0 +1,514 @@
+import { useEffect, useState } from 'react';
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+} from 'recharts';
+import {
+  getRecommendationFeed,
+  acknowledgeRecommendation,
+  getWeeklyForecast,
+  getCostByTask,
+  getCostByRepo,
+} from '../api';
+import type {
+  Recommendation,
+  WeeklyForecast,
+  CostByTaskRow,
+  CostByRepoRow,
+} from '../api';
+import { fmtCost, fmtTokens, fmtDate, fmtDuration } from '../utils';
+
+// ── Severity helpers ────────────────────────────────────────────────────────
+
+const SEV_COLORS: Record<string, { bg: string; text: string; border: string }> = {
+  critical: { bg: '#fee2e2', text: '#991b1b', border: '#fca5a5' },
+  warning:  { bg: '#fef3c7', text: '#92400e', border: '#fde68a' },
+  info:     { bg: '#e0e7ff', text: '#3730a3', border: '#a5b4fc' },
+  ok:       { bg: '#d1fae5', text: '#065f46', border: '#6ee7b7' },
+};
+
+function sevColor(sev: string) {
+  return SEV_COLORS[sev] ?? SEV_COLORS.info;
+}
+
+// ── Evidence display ────────────────────────────────────────────────────────
+
+function EvidenceBlock({ raw }: { raw: string }) {
+  const [open, setOpen] = useState(false);
+  let parsed: Record<string, unknown> | null = null;
+  try { parsed = JSON.parse(raw); } catch { /* not JSON */ }
+
+  if (!parsed) {
+    return <span className="text-xs font-mono opacity-70">{raw}</span>;
+  }
+
+  return (
+    <div>
+      <button
+        onClick={() => setOpen(o => !o)}
+        className="text-xs underline opacity-60 hover:opacity-100"
+        style={{ color: 'var(--accent)' }}
+      >
+        {open ? 'hide evidence' : 'show evidence'}
+      </button>
+      {open && (
+        <dl className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs">
+          {Object.entries(parsed).map(([k, v]) => (
+            <div key={k} className="contents">
+              <dt className="opacity-60">{k}</dt>
+              <dd className="font-mono">{v == null ? '—' : String(v)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
+// ── Recommendation card ─────────────────────────────────────────────────────
+
+function RecCard({
+  rec,
+  onAck,
+}: {
+  rec: Recommendation;
+  onAck: (id: number) => void;
+}) {
+  const c = sevColor(rec.severity);
+  const [acking, setAcking] = useState(false);
+
+  const handleAck = async () => {
+    setAcking(true);
+    try {
+      await acknowledgeRecommendation(rec.id);
+      onAck(rec.id);
+    } finally {
+      setAcking(false);
+    }
+  };
+
+  return (
+    <div
+      className="rounded-lg border p-4 mb-3"
+      style={{ background: 'var(--surface)', borderColor: c.border }}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex-1 min-w-0">
+          {/* Header row */}
+          <div className="flex items-center gap-2 mb-1 flex-wrap">
+            <span
+              className="px-2 py-0.5 rounded text-xs font-semibold uppercase"
+              style={{ background: c.bg, color: c.text }}
+            >
+              {rec.severity}
+            </span>
+            <span className="text-xs font-mono opacity-60">{rec.type}</span>
+            {rec.session_id && (
+              <span className="text-xs opacity-50 truncate max-w-[180px]">
+                session: {rec.session_id.slice(0, 12)}…
+              </span>
+            )}
+          </div>
+
+          {/* Message */}
+          <p className="text-sm font-medium mb-1" style={{ color: 'var(--text)' }}>
+            {rec.message}
+          </p>
+
+          {/* Reason */}
+          <p className="text-xs mb-2 opacity-70" style={{ color: 'var(--text)' }}>
+            {rec.reason}
+          </p>
+
+          {/* Evidence */}
+          <div className="mb-2">
+            <EvidenceBlock raw={rec.evidence} />
+          </div>
+
+          {/* Action */}
+          <div
+            className="text-xs font-semibold px-2 py-1 rounded inline-block mb-1"
+            style={{ background: c.bg, color: c.text }}
+          >
+            Action: {rec.suggested_action}
+          </div>
+
+          {/* Benefit + timestamp */}
+          <div className="flex items-center gap-3 text-xs opacity-50 mt-1">
+            {rec.estimated_benefit && <span>Benefit: {rec.estimated_benefit}</span>}
+            <span>{fmtDate(rec.created_at)}</span>
+          </div>
+        </div>
+
+        {/* Acknowledge button */}
+        <button
+          onClick={handleAck}
+          disabled={acking}
+          className="shrink-0 px-3 py-1.5 rounded text-xs font-medium border transition-opacity"
+          style={{
+            borderColor: 'var(--border)',
+            color: 'var(--text-muted)',
+            opacity: acking ? 0.5 : 1,
+          }}
+        >
+          {acking ? '…' : 'Dismiss'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Forecast card ───────────────────────────────────────────────────────────
+
+function ForecastCard({ forecast }: { forecast: WeeklyForecast }) {
+  const c = sevColor(forecast.severity);
+  return (
+    <div
+      className="rounded-lg border p-5"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex items-center gap-2 mb-3">
+        <h2 className="text-base font-semibold" style={{ color: 'var(--text)' }}>
+          Weekly Burn Forecast
+        </h2>
+        <span
+          className="px-2 py-0.5 rounded text-xs font-semibold uppercase"
+          style={{ background: c.bg, color: c.text }}
+        >
+          {forecast.severity}
+        </span>
+      </div>
+
+      <p className="text-sm mb-3 opacity-80" style={{ color: 'var(--text)' }}>
+        {forecast.advice}
+      </p>
+
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 text-sm">
+        <Stat label="Weekly tokens" value={fmtTokens(forecast.aggregate.weekly_tokens)} />
+        <Stat label="Rate (tokens/h)" value={fmtTokens(forecast.aggregate.rate_per_hour)} />
+        <Stat
+          label="Projected total"
+          value={fmtTokens(forecast.aggregate.projected_total_tokens)}
+        />
+        <Stat
+          label="Worst projected %"
+          value={
+            forecast.worst_projected_pct != null
+              ? `${forecast.worst_projected_pct.toFixed(0)}%`
+              : '—'
+          }
+        />
+      </div>
+
+      <p className="mt-3 text-xs opacity-50" style={{ color: 'var(--text)' }}>
+        Resets in {fmtDuration(Math.round(forecast.hours_to_reset * 3600))} ·{' '}
+        {fmtDate(forecast.reset_at)}
+        {!forecast.caps_known && ' · Cap unknown — configure plan tier for % projections'}
+      </p>
+
+      {/* Per-model table */}
+      {forecast.by_model.length > 0 && (
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                {['Model', 'Weekly', 'Cap', 'Current %', 'Projected %'].map(h => (
+                  <th key={h} className="text-left py-1 pr-3 opacity-60 font-medium">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {forecast.by_model.map(m => (
+                <tr key={m.model} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <td className="py-1 pr-3 font-mono">{m.model}</td>
+                  <td className="py-1 pr-3">{fmtTokens(m.weekly_tokens)}</td>
+                  <td className="py-1 pr-3">{m.weekly_cap ? fmtTokens(m.weekly_cap) : '—'}</td>
+                  <td className="py-1 pr-3">{m.weekly_pct != null ? `${m.weekly_pct}%` : '—'}</td>
+                  <td className="py-1 pr-3">
+                    {m.projected_pct != null ? (
+                      <span
+                        className="px-1.5 py-0.5 rounded font-semibold"
+                        style={
+                          m.projected_pct >= 95
+                            ? { background: '#fee2e2', color: '#991b1b' }
+                            : m.projected_pct >= 80
+                            ? { background: '#fef3c7', color: '#92400e' }
+                            : { background: '#d1fae5', color: '#065f46' }
+                        }
+                      >
+                        {m.projected_pct}%
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Chart card ──────────────────────────────────────────────────────────────
+
+function ChartCard({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div
+      className="rounded-lg border p-5"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+    >
+      <h2 className="text-base font-semibold mb-4" style={{ color: 'var(--text)' }}>
+        {title}
+      </h2>
+      {children}
+    </div>
+  );
+}
+
+function Empty() {
+  return (
+    <p className="text-sm py-8 text-center" style={{ color: 'var(--text-muted)' }}>
+      No data available.
+    </p>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <div className="text-xs mb-0.5 opacity-60" style={{ color: 'var(--text)' }}>
+        {label}
+      </div>
+      <div className="text-base font-semibold" style={{ color: 'var(--text)' }}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
+// ── Main page ───────────────────────────────────────────────────────────────
+
+export default function Advisor() {
+  const [feed, setFeed] = useState<Recommendation[]>([]);
+  const [feedLoading, setFeedLoading] = useState(true);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [windowHours, setWindowHours] = useState(24);
+  const [showAcknowledged, setShowAcknowledged] = useState(false);
+
+  const [forecast, setForecast] = useState<WeeklyForecast | null>(null);
+  const [byTask, setByTask] = useState<CostByTaskRow[]>([]);
+  const [byRepo, setByRepo] = useState<CostByRepoRow[]>([]);
+  const [chartsLoading, setChartsLoading] = useState(true);
+  const [chartsError, setChartsError] = useState<string | null>(null);
+
+  const loadFeed = async () => {
+    setFeedLoading(true);
+    setFeedError(null);
+    try {
+      const res = await getRecommendationFeed({
+        window_hours: windowHours,
+        include_acknowledged: showAcknowledged,
+      });
+      setFeed(res.feed);
+    } catch (e) {
+      setFeedError(String(e));
+    } finally {
+      setFeedLoading(false);
+    }
+  };
+
+  const loadCharts = async () => {
+    setChartsLoading(true);
+    setChartsError(null);
+    try {
+      const [f, t, r] = await Promise.all([
+        getWeeklyForecast(false),
+        getCostByTask(7),
+        getCostByRepo(7),
+      ]);
+      setForecast(f);
+      setByTask(t.by_task);
+      setByRepo(r.by_repo);
+    } catch (e) {
+      setChartsError(String(e));
+    } finally {
+      setChartsLoading(false);
+    }
+  };
+
+  useEffect(() => { loadFeed(); }, [windowHours, showAcknowledged]);
+  useEffect(() => { loadCharts(); }, []);
+
+  const handleAck = (id: number) => {
+    if (!showAcknowledged) {
+      setFeed(f => f.filter(r => r.id !== id));
+    }
+  };
+
+  // Prepare chart data
+  const taskChartData = byTask
+    .slice(0, 10)
+    .map(r => ({ name: r.task_type, cost: r.total_cost }));
+
+  const repoChartData = byRepo
+    .slice(0, 10)
+    .map(r => ({
+      name: r.repo_name.length > 20 ? r.repo_name.slice(-20) : r.repo_name,
+      cost: r.total_cost,
+    }));
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 py-6">
+      <h1 className="text-2xl font-bold mb-6" style={{ color: 'var(--text)' }}>
+        Advisor
+      </h1>
+
+      {/* ── Recommendation feed ── */}
+      <section className="mb-8">
+        <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+          <h2 className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+            Recommendations
+            {feed.length > 0 && (
+              <span
+                className="ml-2 px-2 py-0.5 rounded text-xs font-medium"
+                style={{ background: 'var(--accent-light)', color: 'var(--accent)' }}
+              >
+                {feed.length}
+              </span>
+            )}
+          </h2>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-1.5 text-sm" style={{ color: 'var(--text-muted)' }}>
+              Window
+              <select
+                value={windowHours}
+                onChange={e => setWindowHours(Number(e.target.value))}
+                className="px-2 py-1 rounded border text-sm"
+                style={{
+                  background: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              >
+                <option value={6}>6h</option>
+                <option value={24}>24h</option>
+                <option value={72}>72h</option>
+                <option value={0}>All time</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-sm cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+              <input
+                type="checkbox"
+                checked={showAcknowledged}
+                onChange={e => setShowAcknowledged(e.target.checked)}
+                className="rounded"
+              />
+              Show dismissed
+            </label>
+          </div>
+        </div>
+
+        {feedError && (
+          <div className="mb-3 p-3 rounded text-sm" style={{ background: '#fee2e2', color: '#991b1b' }}>
+            {feedError}
+          </div>
+        )}
+
+        {feedLoading ? (
+          <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+            Loading recommendations…
+          </p>
+        ) : feed.length === 0 ? (
+          <div
+            className="rounded-lg border p-6 text-center text-sm"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+          >
+            No active recommendations in this window.
+          </div>
+        ) : (
+          feed.map(rec => (
+            <RecCard key={rec.id} rec={rec} onAck={handleAck} />
+          ))
+        )}
+      </section>
+
+      {/* ── Advisor insights ── */}
+      <section>
+        <h2 className="text-lg font-semibold mb-4" style={{ color: 'var(--text)' }}>
+          Advisor Insights
+        </h2>
+
+        {chartsError && (
+          <div className="mb-4 p-3 rounded text-sm" style={{ background: '#fee2e2', color: '#991b1b' }}>
+            {chartsError}
+          </div>
+        )}
+
+        {chartsLoading ? (
+          <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+            Loading insights…
+          </p>
+        ) : (
+          <div className="space-y-6">
+            {/* Weekly forecast */}
+            {forecast && <ForecastCard forecast={forecast} />}
+
+            {/* Cost by task */}
+            <ChartCard title="Cost by Task Type (last 7 days)">
+              {taskChartData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={240}>
+                  <BarChart
+                    data={taskChartData}
+                    layout="vertical"
+                    margin={{ left: 24, right: 16, top: 4, bottom: 4 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                    <XAxis
+                      type="number"
+                      tickFormatter={(v: unknown) => fmtCost(v as number)}
+                      tick={{ fontSize: 10 }}
+                    />
+                    <YAxis type="category" dataKey="name" tick={{ fontSize: 10 }} width={100} />
+                    <Tooltip formatter={(v: unknown) => fmtCost(v as number)} />
+                    <Bar dataKey="cost" fill="#6366f1" name="Cost" />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <Empty />
+              )}
+            </ChartCard>
+
+            {/* Cost by repo */}
+            <ChartCard title="Cost by Repo (last 7 days)">
+              {repoChartData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={240}>
+                  <BarChart
+                    data={repoChartData}
+                    layout="vertical"
+                    margin={{ left: 24, right: 16, top: 4, bottom: 4 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                    <XAxis
+                      type="number"
+                      tickFormatter={(v: unknown) => fmtCost(v as number)}
+                      tick={{ fontSize: 10 }}
+                    />
+                    <YAxis type="category" dataKey="name" tick={{ fontSize: 10 }} width={100} />
+                    <Tooltip formatter={(v: unknown) => fmtCost(v as number)} />
+                    <Bar dataKey="cost" fill="#10b981" name="Cost" />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <Empty />
+              )}
+            </ChartCard>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
