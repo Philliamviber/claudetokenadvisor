@@ -1,0 +1,21 @@
+# env / secrets
+.env
+
+# python
+backend/.venv/
+**/__pycache__/
+*.pyc
+
+# data / db
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# node / frontend build
+frontend/node_modules/
+frontend/dist/
+backend/static/
+
+# misc
+.DS_Store

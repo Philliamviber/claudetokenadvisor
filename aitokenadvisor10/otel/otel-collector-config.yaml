@@ -1,0 +1,43 @@
+# OpenTelemetry Collector config for aitokenadvisor10 (source B).
+#
+# Receives OTLP from Claude Code (run with CLAUDE_CODE_ENABLE_TELEMETRY=1 and
+# OTEL_EXPORTER_OTLP_ENDPOINT pointing at this collector), and re-exposes the
+# metrics in Prometheus text format on :9464, which the backend scrapes.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 10s
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    # keep the original metric names (claude_code_*) and resource attributes
+    resource_to_telemetry_conversion:
+      enabled: true
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus, debug]
+    # Claude Code can also emit traces + logs; we accept and drop them here so
+    # the collector doesn't error if they're enabled. Add exporters as needed.
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]

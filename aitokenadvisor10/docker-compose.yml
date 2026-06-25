@@ -1,0 +1,43 @@
+# aitokenadvisor10 — dev stack.
+#   docker compose up --build   then open http://localhost:${APP_PORT:-8080}
+#
+# Services:
+#   backend         FastAPI + built React SPA + SQLite
+#   otel-collector  receives OTLP from Claude Code, exposes Prometheus for the
+#                   backend to scrape (source B)
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.0
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./otel/otel-collector-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC — point Claude Code here
+      - "4318:4318"   # OTLP HTTP
+    # 9464 (Prometheus) stays on the internal network for the backend to scrape.
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/db/advisor.db
+      CLAUDE_DATA_DIR: /data/claude
+      OTEL_PROMETHEUS_URL: http://otel-collector:9464/metrics
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    volumes:
+      - db:/data/db
+      # Your ~/.claude mounted read-only for local transcript parsing (source C).
+      # Override the host path by setting CLAUDE_DATA_DIR_HOST in your shell/.env.
+      - "${CLAUDE_DATA_DIR_HOST:-${HOME}/.claude}:/data/claude:ro"
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+volumes:
+  db:
