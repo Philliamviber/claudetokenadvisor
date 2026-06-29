@@ -34,6 +34,7 @@ export interface CCSession {
   total_output_tokens: number;
   total_cache_read_tokens: number;
   notional_cost: number | null;
+  is_lifecycle?: number;
 }
 
 export interface Prompt {
@@ -178,6 +179,7 @@ export interface StatsData {
     total_cache_read: number | null;
     total_cache_write: number | null;
   };
+  lifecycle_count: number;
 }
 
 export interface AppSettings {
@@ -195,14 +197,15 @@ export interface AppSettings {
 // ── API helpers ────────────────────────────────────────────────────────────
 
 export const getWindows = () => api.get<{ windows: Window5h[] }>('/windows').then(r => r.data.windows);
-export const getSessions = () => api.get<{ sessions: CCSession[] }>('/sessions').then(r => r.data.sessions);
+export const getSessions = (params?: { include_lifecycle?: boolean }) =>
+  api.get<{ sessions: CCSession[] }>('/sessions', { params }).then(r => r.data.sessions);
 export const getPrompts = (params?: { window_id?: string; session_id?: string }) =>
   api.get<{ prompts: Prompt[] }>('/prompts', { params }).then(r => r.data.prompts);
 export const getPrompt = (id: string) => api.get<PromptDetail>(`/prompts/${id}`).then(r => r.data);
 export const reviewPrompt = (id: string, model = 'claude-sonnet-4-6') =>
   api.post<{ review: Review }>(`/prompts/${id}/review`, null, { params: { model } }).then(r => r.data.review);
-export const getStats = (window_id?: string) =>
-  api.get<StatsData>('/stats', { params: window_id ? { window_id } : {} }).then(r => r.data);
+export const getStats = (params?: { window_id?: string; include_lifecycle?: boolean }) =>
+  api.get<StatsData>('/stats', { params: params ?? {} }).then(r => r.data);
 export const getCurrentUsage = () => api.get<CurrentUsage>('/usage/current').then(r => r.data);
 export const getSettings = () => api.get<AppSettings>('/settings').then(r => r.data);
 export const updateSettings = (data: Partial<AppSettings> & { anthropic_api_key?: string }) =>

@@ -65,9 +65,13 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://localhost:5174",
+        "http://localhost:5175",
+        "http://localhost:5176",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",
+        "http://127.0.0.1:5175",
+        "http://127.0.0.1:5176",
         "http://127.0.0.1:3000",
     ],
     allow_credentials=True,
@@ -92,13 +96,26 @@ def _rows_to_list(rows) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 @app.get("/windows")
-def list_windows():
+def list_windows(include_lifecycle: bool = Query(False)):
     """List all 5-hour usage windows, newest first, with token/cost rollups."""
     conn = get_conn()
     try:
-        rows = conn.execute(
-            "SELECT * FROM windows ORDER BY start_time DESC"
-        ).fetchall()
+        if include_lifecycle:
+            rows = conn.execute(
+                "SELECT * FROM windows ORDER BY start_time DESC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT w.* FROM windows w
+                WHERE EXISTS (
+                    SELECT 1 FROM prompts p
+                    JOIN sessions s ON s.session_id = p.session_id
+                    WHERE p.window_id = w.window_id AND s.is_lifecycle = 0
+                )
+                ORDER BY w.start_time DESC
+                """
+            ).fetchall()
         return {"windows": _rows_to_list(rows)}
     finally:
         conn.close()
@@ -109,13 +126,16 @@ def list_windows():
 # ---------------------------------------------------------------------------
 
 @app.get("/sessions")
-def list_sessions():
+def list_sessions(include_lifecycle: bool = Query(False)):
     """List Claude Code sessions with start/end, cwd, branch, totals."""
     conn = get_conn()
     try:
-        rows = conn.execute(
-            "SELECT * FROM sessions ORDER BY start_time DESC"
-        ).fetchall()
+        if include_lifecycle:
+            rows = conn.execute("SELECT * FROM sessions ORDER BY start_time DESC").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE is_lifecycle = 0 ORDER BY start_time DESC"
+            ).fetchall()
         return {"sessions": _rows_to_list(rows)}
     finally:
         conn.close()
@@ -458,16 +478,30 @@ def trigger_review(
 # ---------------------------------------------------------------------------
 
 @app.get("/stats")
-def get_stats(window_id: Optional[str] = Query(None)):
+def get_stats(
+    window_id: Optional[str] = Query(None),
+    include_lifecycle: bool = Query(False),
+):
     """Aggregated data for charts."""
     conn = get_conn()
     try:
+        # lifecycle_count is always the total, regardless of include_lifecycle
+        lc_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM sessions WHERE is_lifecycle = 1"
+        ).fetchone()
+        lifecycle_count: int = lc_row["cnt"] if lc_row else 0
+
         # Build where clause
-        params_where = ""
+        conditions = []
         params: list = []
         if window_id:
-            params_where = "WHERE p.window_id = ?"
+            conditions.append("p.window_id = ?")
             params.append(window_id)
+        if not include_lifecycle:
+            conditions.append(
+                "p.session_id NOT IN (SELECT session_id FROM sessions WHERE is_lifecycle = 1)"
+            )
+        params_where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 
         # Tokens over time (per-prompt, chronological)
         time_rows = conn.execute(
@@ -498,7 +532,6 @@ def get_stats(window_id: Optional[str] = Query(None)):
         ).fetchall()
 
         # Token split totals (for donut chart)
-        split_params = list(params)
         split_row = conn.execute(
             f"""
             SELECT
@@ -509,13 +542,14 @@ def get_stats(window_id: Optional[str] = Query(None)):
             FROM prompts p
             {params_where}
             """,
-            split_params,
+            params,
         ).fetchone()
 
         return {
             "tokens_over_time": _rows_to_list(time_rows),
             "cost_per_prompt": _rows_to_list(cost_rows),
             "token_split": _row_to_dict(split_row) if split_row else {},
+            "lifecycle_count": lifecycle_count,
         }
     finally:
         conn.close()

@@ -20,7 +20,7 @@ export default function Stats() {
 
   useEffect(() => {
     setLoading(true);
-    Promise.all([getStats(windowId), getWindows()])
+    Promise.all([getStats(windowId ? { window_id: windowId } : undefined), getWindows()])
       .then(([s, w]) => { setData(s); setWindows(w); })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));

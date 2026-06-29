@@ -8,6 +8,8 @@ type SortKey = keyof CCSession;
 
 export default function Sessions() {
   const [sessions, setSessions] = useState<CCSession[]>([]);
+  const [lifecycleCount, setLifecycleCount] = useState(0);
+  const [showLifecycle, setShowLifecycle] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>('start_time');
@@ -15,11 +17,20 @@ export default function Sessions() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    getSessions()
-      .then(setSessions)
+    setLoading(true);
+    // Fetch both default and lifecycle-included to get count
+    Promise.all([
+      getSessions({ include_lifecycle: showLifecycle }),
+      getSessions({ include_lifecycle: true }),
+    ])
+      .then(([visible, all]) => {
+        setSessions(visible);
+        const lc = all.filter(s => s.is_lifecycle === 1).length;
+        setLifecycleCount(lc);
+      })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));
-  }, []);
+  }, [showLifecycle]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortAsc(a => !a);
@@ -37,9 +48,23 @@ export default function Sessions() {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-6">
-      <h1 className="text-2xl font-bold mb-6" style={{ color: 'var(--text)' }}>
-        Sessions ({sessions.length})
-      </h1>
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-bold" style={{ color: 'var(--text)' }}>
+          Sessions ({sessions.length})
+        </h1>
+        {lifecycleCount > 0 && (
+          <span className="text-sm" style={{ color: 'var(--text-muted)' }}>
+            Lifecycle/empty sessions: {lifecycleCount}{' '}
+            <button
+              className="underline cursor-pointer"
+              style={{ color: 'var(--accent)' }}
+              onClick={() => setShowLifecycle(v => !v)}
+            >
+              {showLifecycle ? 'hide' : 'show'}
+            </button>
+          </span>
+        )}
+      </div>
 
       {error && (
         <div className="mb-4 p-3 rounded text-sm" style={{ background: '#fee2e2', color: '#991b1b' }}>
@@ -66,7 +91,10 @@ export default function Sessions() {
                 key={s.session_id}
                 onClick={() => navigate(`/prompts?session_id=${encodeURIComponent(s.session_id)}`)}
                 className="cursor-pointer transition-colors"
-                style={{ borderBottom: `1px solid var(--border)` }}
+                style={{
+                  borderBottom: `1px solid var(--border)`,
+                  opacity: s.is_lifecycle ? 0.6 : 1,
+                }}
                 onMouseEnter={e => (e.currentTarget.style.background = 'var(--accent-light)')}
                 onMouseLeave={e => (e.currentTarget.style.background = '')}
               >

@@ -253,6 +253,12 @@ def _run_migrations(conn: sqlite3.Connection):
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_runs_unique ON pr_runs(run_id, pr_number)"
         )
+
+    # PR1: lifecycle flag for zero-token sessions
+    sessions_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "is_lifecycle" not in sessions_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN is_lifecycle INTEGER DEFAULT 0")
+
     conn.commit()
 
 
@@ -327,18 +333,19 @@ def upsert_event(conn: sqlite3.Connection, event: dict):
 
 
 def upsert_session(conn: sqlite3.Connection, session: dict):
+    row = {"is_lifecycle": 0, **session}
     conn.execute(
         """
         INSERT INTO sessions (
             session_id, file_path, cwd, git_branch, start_time, end_time,
             event_count, total_input_tokens, total_output_tokens,
             total_cache_read_tokens, total_cache_write_5m_tokens, total_cache_write_1h_tokens,
-            notional_cost
+            notional_cost, is_lifecycle
         ) VALUES (
             :session_id, :file_path, :cwd, :git_branch, :start_time, :end_time,
             :event_count, :total_input_tokens, :total_output_tokens,
             :total_cache_read_tokens, :total_cache_write_5m_tokens, :total_cache_write_1h_tokens,
-            :notional_cost
+            :notional_cost, :is_lifecycle
         )
         ON CONFLICT(session_id) DO UPDATE SET
             end_time = excluded.end_time,
@@ -348,9 +355,10 @@ def upsert_session(conn: sqlite3.Connection, session: dict):
             total_cache_read_tokens = excluded.total_cache_read_tokens,
             total_cache_write_5m_tokens = excluded.total_cache_write_5m_tokens,
             total_cache_write_1h_tokens = excluded.total_cache_write_1h_tokens,
-            notional_cost = excluded.notional_cost
+            notional_cost = excluded.notional_cost,
+            is_lifecycle = excluded.is_lifecycle
         """,
-        session,
+        row,
     )
 
 

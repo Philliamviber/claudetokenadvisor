@@ -260,6 +260,8 @@ def build_cc_sessions(events: list[dict]) -> list[dict]:
         )
         cwd = next((e.get("cwd") for e in sorted_evs if e.get("cwd")), None)
         branch = next((e.get("git_branch") for e in sorted_evs if e.get("git_branch")), None)
+        notional_cost = cost if cost > 0 else None
+        is_lifecycle = 1 if (totals["total_output_tokens"] == 0 and not notional_cost) else 0
         sessions.append({
             "session_id": sid,
             "file_path": file_by_session[sid],
@@ -269,7 +271,8 @@ def build_cc_sessions(events: list[dict]) -> list[dict]:
             "end_time": sorted_evs[-1]["timestamp"] if sorted_evs else None,
             "event_count": len(sorted_evs),
             **totals,
-            "notional_cost": cost if cost > 0 else None,
+            "notional_cost": notional_cost,
+            "is_lifecycle": is_lifecycle,
         })
     return sessions
 
