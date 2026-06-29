@@ -198,6 +198,38 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_type    ON artifacts(artifact_type);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id               TEXT PRIMARY KEY,
+    repo                 TEXT,
+    branch               TEXT,
+    start_time           TEXT,
+    end_time             TEXT,
+    pr_count             INTEGER,
+    total_notional_cost  REAL,
+    status               TEXT,
+    source               TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pr_runs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id           TEXT,
+    pr_number        INTEGER,
+    session_id       TEXT,
+    repo             TEXT,
+    branch           TEXT,
+    flag_status      TEXT,
+    status           TEXT,
+    review_score     INTEGER,
+    notional_cost    REAL,
+    total_tokens     INTEGER,
+    runtime_minutes  REAL,
+    loop_count       INTEGER,
+    efficiency_score REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_runs_run     ON pr_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_pr_runs_session ON pr_runs(session_id);
 """
 
 
@@ -214,6 +246,13 @@ def _run_migrations(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE events ADD COLUMN repo_name TEXT")
     if "context_tokens_estimate" not in events_cols:
         conn.execute("ALTER TABLE events ADD COLUMN context_tokens_estimate INTEGER")
+
+    # PR0: ensure unique constraint for pr_runs(run_id, pr_number) via index
+    existing_indexes = {row[1] for row in conn.execute("SELECT * FROM sqlite_master WHERE type='index'")}
+    if "idx_pr_runs_unique" not in existing_indexes:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_runs_unique ON pr_runs(run_id, pr_number)"
+        )
     conn.commit()
 
 
@@ -413,6 +452,59 @@ def reset_ingest_state(conn: sqlite3.Connection, file_path: Optional[str] = None
         conn.execute("DELETE FROM ingest_state WHERE file_path = ?", (file_path,))
     else:
         conn.execute("DELETE FROM ingest_state")
+
+
+# ---------------------------------------------------------------------------
+# Run-grouping upserts (PR0)
+# ---------------------------------------------------------------------------
+
+def upsert_run(conn: sqlite3.Connection, run: dict):
+    """Idempotent upsert for an orchestrator run, keyed on run_id."""
+    conn.execute(
+        """
+        INSERT INTO runs (
+            run_id, repo, branch, start_time, end_time,
+            pr_count, total_notional_cost, status, source
+        ) VALUES (
+            :run_id, :repo, :branch, :start_time, :end_time,
+            :pr_count, :total_notional_cost, :status, :source
+        )
+        ON CONFLICT(run_id) DO UPDATE SET
+            end_time            = excluded.end_time,
+            pr_count            = excluded.pr_count,
+            total_notional_cost = excluded.total_notional_cost,
+            status              = excluded.status
+        """,
+        run,
+    )
+
+
+def upsert_pr_run(conn: sqlite3.Connection, pr_run: dict):
+    """Idempotent upsert for a per-PR result, keyed on (run_id, pr_number)."""
+    conn.execute(
+        """
+        INSERT INTO pr_runs (
+            run_id, pr_number, session_id, repo, branch,
+            flag_status, status, review_score, notional_cost,
+            total_tokens, runtime_minutes, loop_count, efficiency_score
+        ) VALUES (
+            :run_id, :pr_number, :session_id, :repo, :branch,
+            :flag_status, :status, :review_score, :notional_cost,
+            :total_tokens, :runtime_minutes, :loop_count, :efficiency_score
+        )
+        ON CONFLICT(run_id, pr_number) DO UPDATE SET
+            session_id       = excluded.session_id,
+            flag_status      = excluded.flag_status,
+            status           = excluded.status,
+            review_score     = excluded.review_score,
+            notional_cost    = excluded.notional_cost,
+            total_tokens     = excluded.total_tokens,
+            runtime_minutes  = excluded.runtime_minutes,
+            loop_count       = excluded.loop_count,
+            efficiency_score = excluded.efficiency_score
+        """,
+        pr_run,
+    )
 
 
 # ---------------------------------------------------------------------------
