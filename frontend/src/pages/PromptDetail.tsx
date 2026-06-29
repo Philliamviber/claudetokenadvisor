@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { getPrompt, reviewPrompt, getPromptFanout } from '../api';
-import type { PromptDetail, Review, PromptFanout, FanoutTreeNode, InitialPromptShare } from '../api';
+import { getPrompt, reviewPrompt, getPromptFanout, getPromptSafety } from '../api';
+import type { PromptDetail, Review, PromptFanout, FanoutTreeNode, InitialPromptShare, PromptSafety } from '../api';
 import { fmtTokens, fmtCost, fmtDate, scoreBadgeClass } from '../utils';
 
 export default function PromptDetailPage() {
@@ -14,6 +14,8 @@ export default function PromptDetailPage() {
   const [expanded, setExpanded] = useState(false);
   const [hideText, setHideText] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [safety, setSafety] = useState<PromptSafety | null>(null);
+  const [safetyLoading, setSafetyLoading] = useState(false);
 
   const load = () => {
     if (!id) return;
@@ -28,6 +30,19 @@ export default function PromptDetailPage() {
   };
 
   useEffect(() => { load(); }, [id]);
+
+  const handleSafetyScan = async () => {
+    if (!id) return;
+    setSafetyLoading(true);
+    try {
+      const s = await getPromptSafety(id);
+      setSafety(s);
+    } catch {
+      // non-fatal
+    } finally {
+      setSafetyLoading(false);
+    }
+  };
 
   const handleReview = async (model: string) => {
     if (!id) return;
@@ -100,9 +115,10 @@ export default function PromptDetailPage() {
               </p>
             ) : (
               <>
-                <pre className="text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--text)' }}>
-                  {displayText || '(empty)'}
-                </pre>
+                <HighlightedPromptText
+                  text={displayText || '(empty)'}
+                  safety={safety}
+                />
                 {showToggle && (
                   <button
                     onClick={() => setExpanded(e => !e)}
@@ -113,6 +129,27 @@ export default function PromptDetailPage() {
                   </button>
                 )}
               </>
+            )}
+          </Card>
+
+          {/* Safety scan */}
+          <Card title="Encoding & Truncation Safety">
+            {safety ? (
+              <SafetyPanel safety={safety} />
+            ) : (
+              <div className="flex items-center gap-3">
+                <p className="text-sm flex-1" style={{ color: 'var(--text-muted)' }}>
+                  Scan for encoding corruption and truncation artifacts.
+                </p>
+                <button
+                  onClick={handleSafetyScan}
+                  disabled={safetyLoading}
+                  className="px-3 py-1.5 rounded text-xs font-medium"
+                  style={{ background: 'var(--accent)', color: '#fff', opacity: safetyLoading ? 0.6 : 1 }}
+                >
+                  {safetyLoading ? 'Scanning…' : 'Run scan'}
+                </button>
+              </div>
             )}
           </Card>
 
@@ -474,6 +511,118 @@ function InitialPromptSharePanel({ share }: { share: InitialPromptShare }) {
         </div>
       )}
     </Card>
+  );
+}
+
+// ── Safety Panel (FR-004 / FR-005) ───────────────────────────────────────────
+
+function HighlightedPromptText({ text, safety }: { text: string; safety: PromptSafety | null }) {
+  if (!safety || safety.encoding.encoding_warning_count === 0) {
+    return (
+      <pre className="text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--text)' }}>
+        {text}
+      </pre>
+    );
+  }
+
+  // Build set of corrupt positions for O(1) lookup
+  const corruptPositions = new Set(safety.encoding.locations.map(l => l.pos));
+  const parts: React.ReactNode[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (corruptPositions.has(i)) {
+      parts.push(
+        <mark key={i} title={safety.encoding.locations.find(l => l.pos === i)?.kind}
+          style={{ background: '#fef08a', color: '#78350f', borderRadius: 2 }}>
+          {text[i]}
+        </mark>
+      );
+      i++;
+    } else {
+      let j = i + 1;
+      while (j < text.length && !corruptPositions.has(j)) j++;
+      parts.push(<span key={i}>{text.slice(i, j)}</span>);
+      i = j;
+    }
+  }
+
+  return (
+    <pre className="text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--text)' }}>
+      {parts}
+    </pre>
+  );
+}
+
+function SafetyPanel({ safety }: { safety: PromptSafety }) {
+  const { encoding, truncation, would_block } = safety;
+  const blockBg = would_block ? '#fee2e2' : '#f0fdf4';
+  const blockColor = would_block ? '#991b1b' : '#166534';
+  const blockLabel = would_block ? 'Would block' : 'Clean';
+
+  return (
+    <div className="space-y-3">
+      {/* Overall verdict */}
+      <div className="flex items-center gap-2 px-2 py-1.5 rounded text-xs font-semibold"
+        style={{ background: blockBg, color: blockColor }}>
+        {would_block ? '⚠ ' : '✓ '}{blockLabel}
+        {would_block && ' — advisory flag (not enforced)'}
+      </div>
+
+      {/* Encoding */}
+      <div>
+        <div className="text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>
+          ENCODING ({encoding.encoding_warning_count} warning{encoding.encoding_warning_count !== 1 ? 's' : ''})
+        </div>
+        {encoding.encoding_warning_count > 0 ? (
+          <div className="space-y-1">
+            {encoding.locations.slice(0, 5).map((loc, i) => (
+              <div key={i} className="text-xs px-2 py-1 rounded font-mono"
+                style={{ background: '#fef3c7', color: '#92400e' }}>
+                pos {loc.pos} — {loc.kind}
+                {loc.preview && <span className="ml-2 opacity-70">"{loc.preview}"</span>}
+              </div>
+            ))}
+            {encoding.locations.length > 5 && (
+              <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                …and {encoding.locations.length - 5} more
+              </div>
+            )}
+            {encoding.ascii_safe_preview && (
+              <div className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                Suggested fix: replace corrupted bytes with ASCII-safe equivalents
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs" style={{ color: '#16a34a' }}>No encoding issues</p>
+        )}
+      </div>
+
+      {/* Truncation */}
+      <div>
+        <div className="text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>
+          TRUNCATION (score {truncation.truncation_score.toFixed(2)})
+        </div>
+        {truncation.truncation_score > 0 ? (
+          <div className="space-y-1">
+            {truncation.blocking_reason && (
+              <div className="text-xs px-2 py-1 rounded"
+                style={{ background: '#fef3c7', color: '#92400e' }}>
+                {truncation.blocking_reason}
+              </div>
+            )}
+            {truncation.suspicious_line && (
+              <div className="text-xs font-mono px-2 py-1 rounded"
+                style={{ background: '#f1f5f9', color: 'var(--text)' }}>
+                Last line: "{truncation.suspicious_line}"
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs" style={{ color: '#16a34a' }}>No truncation detected</p>
+        )}
+      </div>
+    </div>
   );
 }
 

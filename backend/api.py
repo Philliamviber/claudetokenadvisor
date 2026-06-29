@@ -492,6 +492,108 @@ def trigger_review(
 
 
 # ---------------------------------------------------------------------------
+# Routes: Prompt Safety (FR-004 / FR-005)
+# ---------------------------------------------------------------------------
+
+_SAFETY_ENCODING_THRESHOLD = 1   # would_block when encoding_warning_count >= this
+_SAFETY_TRUNCATION_THRESHOLD = 0.5  # would_block when truncation_score >= this
+
+
+@app.get("/prompts/{prompt_uuid}/safety")
+def get_prompt_safety(prompt_uuid: str):
+    """
+    Run encoding and truncation scans on a prompt's user_text.
+    Advisory only — gating is the caller's responsibility via would_block.
+    """
+    from .promptcheck import run_safety_checks  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT user_text, quality FROM prompts WHERE prompt_uuid = ?",
+            (prompt_uuid,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+
+        user_text = row["user_text"] or ""
+        result = run_safety_checks(user_text)
+
+        # Persist scan summary back into the quality column (additive)
+        summary = {
+            "encoding_warning_count": result["encoding"]["encoding_warning_count"],
+            "truncation_score": result["truncation"]["truncation_score"],
+            "would_block": result["would_block"],
+        }
+        conn.execute(
+            "UPDATE prompts SET quality = ? WHERE prompt_uuid = ?",
+            (json.dumps(summary), prompt_uuid),
+        )
+        conn.commit()
+
+        return {
+            "prompt_uuid": prompt_uuid,
+            "encoding": result["encoding"],
+            "truncation": result["truncation"],
+            "would_block": result["would_block"],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/prompts/safety/summary")
+def get_safety_summary(
+    encoding_min: int = Query(1, description="Min encoding warnings to flag"),
+    truncation_min: float = Query(0.5, description="Min truncation score to flag"),
+):
+    """
+    Batch summary: counts of prompts above encoding/truncation thresholds.
+    Only considers prompts that have already been scanned (quality IS NOT NULL).
+    """
+    import json  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT prompt_uuid, quality FROM prompts WHERE quality IS NOT NULL"
+        ).fetchall()
+
+        encoding_flagged = 0
+        truncation_flagged = 0
+        both_flagged = 0
+        total_scanned = 0
+
+        for row in rows:
+            try:
+                q = json.loads(row["quality"])
+            except (ValueError, TypeError):
+                continue
+            total_scanned += 1
+            enc_flag = q.get("encoding_warning_count", 0) >= encoding_min
+            trunc_flag = q.get("truncation_score", 0.0) >= truncation_min
+            if enc_flag:
+                encoding_flagged += 1
+            if trunc_flag:
+                truncation_flagged += 1
+            if enc_flag and trunc_flag:
+                both_flagged += 1
+
+        return {
+            "total_scanned": total_scanned,
+            "encoding_flagged": encoding_flagged,
+            "truncation_flagged": truncation_flagged,
+            "both_flagged": both_flagged,
+            "thresholds": {
+                "encoding_min": encoding_min,
+                "truncation_min": truncation_min,
+            },
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: Stats
 # ---------------------------------------------------------------------------
 

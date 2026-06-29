@@ -277,6 +277,30 @@ export const triggerIngest = () => api.post('/ingest').then(r => r.data);
 export const getPromptFanout = (id: string) =>
   api.get<PromptFanout>(`/prompts/${id}/fanout`).then(r => r.data);
 
+export interface EncodingScan {
+  encoding_warning_count: number;
+  locations: Array<{ pos: number; kind: string; preview: string }>;
+  ascii_safe_preview: string;
+  would_block: boolean;
+}
+
+export interface TruncationScan {
+  truncation_score: number;
+  suspicious_line: string | null;
+  blocking_reason: string | null;
+  would_block: boolean;
+}
+
+export interface PromptSafety {
+  prompt_uuid: string;
+  encoding: EncodingScan;
+  truncation: TruncationScan;
+  would_block: boolean;
+}
+
+export const getPromptSafety = (id: string) =>
+  api.get<PromptSafety>(`/prompts/${id}/safety`).then(r => r.data);
+
 // ── Recommendation feed ────────────────────────────────────────────────────
 
 export interface Recommendation {

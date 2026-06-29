@@ -259,6 +259,11 @@ def _run_migrations(conn: sqlite3.Connection):
     if "is_lifecycle" not in sessions_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN is_lifecycle INTEGER DEFAULT 0")
 
+    # PR5: quality scan summary (JSON) on prompts
+    prompts_cols2 = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
+    if "quality" not in prompts_cols2:
+        conn.execute("ALTER TABLE prompts ADD COLUMN quality TEXT")
+
     conn.commit()
 
 
