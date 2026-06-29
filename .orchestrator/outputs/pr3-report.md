@@ -1,102 +1,78 @@
-# PR3 Audit Report — Incremental Rebuild + Ingest Lock
+# PR3 Audit Report — FR-009: Outcome Tracking for PR Sessions
 
-## Summary
+## Commit
 
-Implemented BUG-1 (O(history) full rebuild on every request) and BUG-6
-(no ingest lock → concurrent ingests corrupt DB or raise "database is locked").
-
----
+SHA: `6c8aca980ec8001c52121729f7e4a3ba467dbc3d`
+Branch: `advisor-v2`
 
 ## Files Changed
 
 | File | Change |
-|---|---|
-| `backend/sessions.py` | Added `incremental_rebuild(new_events)` (56 lines) |
-| `backend/api.py` | Added `threading`, `_INGEST_LOCK`, import of `incremental_rebuild`; modified both ingest routes |
-| `backend/tests/test_incremental.py` | New file — 10 tests (204 lines) |
+|------|--------|
+| `backend/runs.py` | Replaced `_read_flag_status` with `_parse_flag_file`; added `_STATUS_LINE_RE` and `_BLOCKING_MARKERS`; updated `_build_orchestrator_run` to use new status mapping |
+| `backend/api.py` | Updated `GET /runs/{run_id}` to compute and return `outcomes` block (counts by status, cost_per_successful_pr, cost_per_failed_pr) |
+| `backend/tests/test_outcomes.py` | New: 19 tests covering flag parser, integration, and API |
+| `frontend/src/api.ts` | Added `PrRun`, `OrchestratorRun`, `RunDetail` types; `getRuns`, `getRunDetail` helpers |
+| `frontend/src/pages/Sessions.tsx` | Added Runs panel with expandable run detail, `StatusBadge` component |
 
-**Commit SHA:** `a19e1c1`
+## Acceptance Items
 
----
+### 1. `python -m pytest backend/tests/test_outcomes.py -q` passes including missing-flag-file case
+**SATISFIED** — 19 tests pass including:
+- `TestParseFlagFile::test_missing_file_returns_unknown` — missing flag dir returns `('unknown', 'unknown')`
+- `TestParseFlagFile::test_empty_file_returns_unknown` — empty file returns `('unknown', 'unknown')`
+- `TestParseFlagFile::test_malformed_first_line_returns_unknown`
+- Full integration: green→success, red→redflag, missing→unknown
 
-## Acceptance Criteria
+### 2. TestClient `GET /runs/{run_id}` returns per-PR `status` in {success, redflag, blocked, unknown} and non-null cost_per_successful_pr when at least one green PR exists
+**SATISFIED** — tests:
+- `TestOutcomesAPI::test_pr_status_in_response`
+- `TestOutcomesAPI::test_cost_per_successful_pr_non_null_when_green_exists`
+- `TestOutcomesAPI::test_cost_math_correct`
 
-### 1. Full-vs-incremental reconciliation test passes
+### 3. `gh issue close 10`; state is CLOSED
+**SATISFIED** — issue #10 closed and confirmed via `gh issue view 10 --json state` → `{"state":"CLOSED"}`.
 
-`backend/tests/test_incremental.py` — class `TestReconciliation`:
+### 4. No regressions
+**SATISFIED** — Full suite: 721 passed, 0 failed.
 
-- `test_single_session_matches_full_rebuild` — inserts 4 events, runs `rebuild_all()`,
-  clears derived tables, runs `incremental_rebuild(events)`, asserts session token totals,
-  prompt token totals, window_id assignments, and window prompt_count all match.
-- `test_two_sessions_match_full_rebuild` — same for 2 sessions.
-- `test_incremental_only_updates_touched_session` — adds events only to sess-A; verifies
-  sess-B's prompt and window_id are untouched; verifies new prompt u3 appears in sess-A.
-- `test_empty_new_events_is_noop` — `incremental_rebuild([])` returns `{"sessions":0,...}`
-  and leaves DB state unchanged.
-- `test_window_assignment_consistent_after_incremental` — two prompts within a 30-min gap
-  land in the same window under both full and incremental rebuild.
+## Implementation Details
 
-### 2. Concurrent ingest returns 409, not corruption or `database is locked`
+### Flag-file parser (`_parse_flag_file`)
+- Globs `*flagpr{N}.md` in flags dir, validates filename against `_FLAG_RE`
+- Reads first line of file content (not just filename) as authoritative
+- `STATUS: GREEN` → `('GREEN', 'success')`
+- `STATUS: RED` → `('RED', 'redflag')`
+- `STATUS: BLOCKED/HALT/STOP` → `('unknown', 'blocked')`
+- Missing file / empty / no STATUS line → `('unknown', 'unknown')`
+- All file errors caught; tolerant of OSError
 
-`backend/tests/test_incremental.py` — class `TestIngestLock`:
+### Status mapping
+`pr_runs.flag_status`: raw value from first line word (GREEN/RED/unknown)
+`pr_runs.status`: semantic outcome (success/redflag/blocked/unknown)
+Inferred-path runs retain `status='done'` (unchanged — no flag files for inferred).
 
-- `test_lock_exists_on_api_module` — `api._INGEST_LOCK` is a `threading.Lock`.
-- `test_second_acquire_fails_when_locked` — held lock cannot be re-acquired (non-reentrant).
-- `test_trigger_ingest_returns_409_when_lock_held` — acquires lock in test, calls
-  `trigger_ingest()` directly, asserts `HTTPException(409)` with "already in progress".
-- `test_trigger_force_reparse_returns_409_when_lock_held` — same for force-reparse route.
-- `test_lock_released_after_successful_ingest` — after a mocked successful ingest,
-  `_INGEST_LOCK.locked()` is False.
-- `test_lock_released_after_ingest_exception` — `parse_all` raises; lock still released;
-  propagated as `HTTPException(500)`.
-- `test_concurrent_threads_only_one_proceeds` — Thread t1 holds lock while inside slow
-  `parse_all`; main thread calls `trigger_ingest` and gets 409; t1 subsequently gets 200.
-  Exactly one 409 and one 200 in results.
+### Outcome metrics in API
+`GET /runs/{run_id}` response now includes:
+```json
+{
+  "outcomes": {
+    "counts": {"success": N, "redflag": N, "blocked": N, "unknown": N},
+    "cost_per_successful_pr": X.XX or null,
+    "cost_per_failed_pr": X.XX or null
+  }
+}
+```
 
----
-
-## Design Decisions
-
-**Incremental rebuild algorithm:**
-- Identifies `touched_session_ids` from new_events.
-- For each touched session: re-fetches ALL events for that session from DB (correct, since
-  prior events may have been re-ordered by BUG-5 normalisation in PR2).
-- Rebuilds session aggregate and prompts for those sessions only.
-- Re-assigns windows globally from the `prompts` table (no `raw_json` blobs — lightweight).
-  Window assignment must be global because windows are cross-session and time-ordered.
-- Updates `window_id` on all prompts in-place (idempotent).
-
-**Why global window re-assignment is safe:**
-- `assign_windows` is deterministic and purely functional over prompt timestamps.
-- New prompts are always at the tail (append-only ingest), so existing window IDs are
-  stable; only the most recent window may grow or a new one may be created.
-- Running it on all prompts is O(prompts) not O(events); prompts table has no `raw_json`.
-
-**Lock design:**
-- `threading.Lock()` at module level in `api.py` (`_INGEST_LOCK`).
-- `acquire(blocking=False)` in both ingest routes; 409 is raised BEFORE the `try` block,
-  so the `finally: release()` only runs when the lock was actually acquired.
-- Startup lifespan (one-time, before requests) is not gated by the lock (safe: no
-  concurrent requests can arrive before the ASGI server starts accepting them).
-- Force-reparse keeps `rebuild_all()` (full rebuild) since it resets ingest state and
-  re-reads every event; `incremental_rebuild` would work too (all events become "new")
-  but the full rebuild path is explicit and reviewed.
-
----
+### Frontend
+- `StatusBadge` component: green/red/yellow/gray coloring
+- Runs panel on Sessions page: expandable per-run detail with PR status badges and cost-per-outcome rollups
 
 ## Deviations
+None.
 
-None. Scope strictly limited to BUG-1 + BUG-6 / CTA-006.
-
----
-
-## PR4 Must Know
-
-- `incremental_rebuild` is the standard ingest path; `rebuild_all` is now admin-only
-  (force-reparse route and first startup).
-- The `sessions` count returned by `incremental_rebuild` is the number of **touched**
-  session IDs, not the total session count.
-- Window re-assignment reads from the `prompts` table; any field added to prompts in PR4
-  (e.g. `has_subagents`, `subagent_fanout`) will be populated by `upsert_prompt` in the
-  incremental path automatically.
-- `_INGEST_LOCK` is importable from `backend.api` for test access.
+## Notes for PR4
+- `pr_runs.status` values are now `success | redflag | blocked | unknown` (not `done`)
+- Inferred-path runs still produce `status='done'` for their pr_runs (no flag files available)
+- `_parse_flag_file` replaces `_read_flag_status` entirely — no backward-compat wrapper
+- PR8 can use `status` directly as an efficiency input as planned
