@@ -2631,6 +2631,86 @@ def get_cost_estimate(
 
 
 # ---------------------------------------------------------------------------
+# Routes: Draft prompt scorer (PR14 / issue #17)
+# ---------------------------------------------------------------------------
+
+class ScoreDraftRequest(BaseModel):
+    prompt_text: str
+    model: Optional[str] = None  # sonnet | opus | haiku; defaults to sonnet
+
+
+@app.post("/score-draft")
+def score_draft(body: ScoreDraftRequest):
+    """
+    PR14 — Score a draft prompt before running it.
+
+    Always runs deterministic checks from promptcheck.score_quality (no API key
+    required). When an API key is configured, also calls the AI reviewer rubric
+    on the pasted text and returns an ai_review block.
+
+    The text is never persisted to the database.
+    Secrets are redacted via redact.py before any external call.
+
+    Returns:
+      deterministic_score: int 0-10
+      checks:              dict[str, bool]
+      suggestions:         list[str]  (deterministic rewrite hints)
+      ai_review:           {score, verdict, issues, rewrite_suggestions} | null
+      suggested_rewrite:   str | null  (first AI rewrite suggestion, or first
+                           deterministic suggestion when no AI key)
+      note:                advisory disclaimer
+    """
+    from .promptcheck import score_quality  # noqa: PLC0415
+    from .redact import redact_secrets  # noqa: PLC0415
+    from .reviewer import score_draft_text, MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU, VALID_MODELS  # noqa: PLC0415
+
+    raw_text = body.prompt_text or ""
+    if not raw_text.strip():
+        raise HTTPException(status_code=422, detail="prompt_text must not be empty")
+
+    # Deterministic checks — always, no API key needed, no redaction needed
+    det = score_quality(raw_text)
+
+    # Redact before any external call
+    redacted_text = redact_secrets(raw_text) or raw_text
+
+    # AI review — only when key is configured
+    review_model = body.model if body.model in VALID_MODELS else MODEL_SONNET
+    ai_review = None
+    if settings.has_api_key():
+        ai_result, ai_err = score_draft_text(redacted_text, review_model=review_model)
+        if ai_result:
+            ai_review = {
+                "score":               ai_result.get("score"),
+                "verdict":             ai_result.get("verdict"),
+                "issues":              ai_result.get("issues", []),
+                "rewrite_suggestions": ai_result.get("rewrite_suggestions", []),
+                "claude_code_tips":    ai_result.get("claude_code_tips", []),
+            }
+        else:
+            logger.warning("score_draft AI call failed (non-fatal): %s", ai_err)
+
+    # Single consolidated rewrite field: prefer AI's first suggestion
+    suggested_rewrite: Optional[str] = None
+    if ai_review and ai_review.get("rewrite_suggestions"):
+        suggested_rewrite = ai_review["rewrite_suggestions"][0]
+    elif det["suggestions"]:
+        suggested_rewrite = det["suggestions"][0]
+
+    return {
+        "deterministic_score": det["score"],
+        "checks":              det["checks"],
+        "suggestions":         det["suggestions"],
+        "ai_review":           ai_review,
+        "suggested_rewrite":   suggested_rewrite,
+        "note": (
+            "Scores are advisory only. "
+            "AI review requires ANTHROPIC_API_KEY; omitted when key is absent."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

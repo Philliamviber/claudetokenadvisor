@@ -259,6 +259,92 @@ def run_review(
         return None, f"Review failed: {e}"
 
 
+def score_draft_text(
+    prompt_text: str,
+    review_model: str = MODEL_SONNET,
+) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Run AI review on arbitrary draft text without persisting to the database.
+    Returns (result_dict, error_string). result_dict is None on error.
+    Caller is responsible for redacting secrets before passing prompt_text.
+    """
+    if review_model not in VALID_MODELS:
+        review_model = MODEL_SONNET
+
+    if not prompt_text or not prompt_text.strip():
+        return None, "Prompt text is empty"
+
+    try:
+        client = _get_client()
+    except (ImportError, ValueError) as e:
+        return None, str(e)
+
+    try:
+        user_msg = _build_user_message(prompt_text, None, {})
+
+        response = client.messages.create(
+            model=review_model,
+            max_tokens=1024,
+            system=[
+                {
+                    "type": "text",
+                    "text": _RUBRIC,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            messages=[{"role": "user", "content": user_msg}],
+        )
+
+        raw_text = response.content[0].text if response.content else ""
+        result = _parse_json_response(raw_text)
+
+        score = result.get("score")
+        if not isinstance(score, int) or not (1 <= score <= 10):
+            result["score"] = max(1, min(10, int(score or 5)))
+
+        # Log real API usage (best-effort)
+        try:
+            from .db import get_conn as _get_conn, insert_api_usage  # noqa: PLC0415
+            from .pricing import compute_turn_cost  # noqa: PLC0415
+            usage = response.usage
+            in_tok = getattr(usage, "input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            cr_tok  = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cc_tok  = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cost = compute_turn_cost(
+                model=review_model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_input_tokens=cr_tok,
+                ephemeral_5m_input_tokens=cc_tok,
+            )
+            _conn = _get_conn()
+            try:
+                insert_api_usage(
+                    _conn,
+                    model=review_model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cr_tok,
+                    cache_creation_tokens=cc_tok,
+                    cost_usd=cost,
+                    source="score_draft",
+                )
+                _conn.commit()
+            finally:
+                _conn.close()
+        except Exception as _log_err:  # noqa: BLE001
+            logger.warning("api_usage logging failed (non-fatal): %s", _log_err)
+
+        return result, None
+
+    except json.JSONDecodeError as e:
+        return None, f"AI returned non-JSON response: {e}"
+    except Exception as e:  # noqa: BLE001
+        logger.error("score_draft_text failed: %s", e)
+        return None, f"Review failed: {e}"
+
+
 def _save_review(prompt_uuid: str, model_used: str, result: dict, raw_response: str):
     """Persist review result to SQLite."""
     conn = get_conn()

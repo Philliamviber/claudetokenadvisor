@@ -675,3 +675,27 @@ export const getExportUrl = (
   if (params?.days != null) p.set('days', String(params.days));
   return `http://localhost:8000/export.csv?${p.toString()}`;
 };
+
+// ── Draft prompt scorer (PR14 / issue #17) ────────────────────────────────
+
+export interface ScoreDraftAiReview {
+  score: number;
+  verdict: string;
+  issues: string[];
+  rewrite_suggestions: string[];
+  claude_code_tips: string[];
+}
+
+export interface ScoreDraftResult {
+  deterministic_score: number;
+  checks: PromptQualityChecks;
+  suggestions: string[];
+  ai_review: ScoreDraftAiReview | null;
+  suggested_rewrite: string | null;
+  note: string;
+}
+
+export const scoreDraft = (prompt_text: string, model?: string) =>
+  api
+    .post<ScoreDraftResult>('/score-draft', { prompt_text, model })
+    .then(r => r.data);

@@ -13,6 +13,7 @@ import {
   getRunEfficiency,
   getRunModelRecs,
   getBoilerplate,
+  scoreDraft,
 } from '../api';
 import type {
   Recommendation,
@@ -26,6 +27,7 @@ import type {
   PrModelRec,
   BoilerplateSection,
   BoilerplateResponse,
+  ScoreDraftResult,
 } from '../api';
 import { fmtCost, fmtTokens, fmtDate, fmtDuration } from '../utils';
 
@@ -714,6 +716,230 @@ function BoilerplatePanel() {
   );
 }
 
+// ── Score a Draft card ──────────────────────────────────────────────────────
+
+const CHECK_LABELS: Record<string, string> = {
+  has_single_pr_scope:      'Single scope',
+  has_acceptance_criteria:  'Acceptance criteria',
+  has_gate_or_precondition: 'Gate / precondition',
+  has_stop_condition:       'Stop condition',
+  has_loop_budget:          'Loop budget',
+  has_encoding_artifacts:   'Encoding artifacts',
+  has_truncation_risk:      'Truncation risk',
+  has_repeated_boilerplate: 'Repeated boilerplate',
+};
+
+const NEGATIVE_CHECKS = new Set([
+  'has_encoding_artifacts',
+  'has_truncation_risk',
+  'has_repeated_boilerplate',
+]);
+
+function ScoreDraftCard() {
+  const [text, setText] = useState('');
+  const [model, setModel] = useState('claude-sonnet-4-6');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<ScoreDraftResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleScore = async () => {
+    if (!text.trim()) return;
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    try {
+      const res = await scoreDraft(text, model);
+      setResult(res);
+    } catch (e: unknown) {
+      const msg = (e as { response?: { data?: { detail?: string } }; message?: string })
+        ?.response?.data?.detail ?? String(e);
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const scoreColor = (s: number) => {
+    if (s >= 8) return '#065f46';
+    if (s >= 5) return '#92400e';
+    return '#991b1b';
+  };
+
+  const scoreBg = (s: number) => {
+    if (s >= 8) return '#d1fae5';
+    if (s >= 5) return '#fef3c7';
+    return '#fee2e2';
+  };
+
+  return (
+    <div
+      className="rounded-lg border p-5 mb-8"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+    >
+      <h2 className="text-lg font-semibold mb-1" style={{ color: 'var(--text)' }}>
+        Score a Draft Prompt
+      </h2>
+      <p className="text-xs mb-4 opacity-60" style={{ color: 'var(--text-muted)' }}>
+        Paste a prompt to get deterministic quality checks + AI score (if API key is configured).
+        Text is not saved.
+      </p>
+
+      <textarea
+        value={text}
+        onChange={e => setText(e.target.value)}
+        rows={8}
+        placeholder="Paste your Claude Code prompt here…"
+        className="w-full rounded border p-3 text-sm font-mono mb-3 resize-y"
+        style={{
+          background: 'var(--bg)',
+          borderColor: 'var(--border)',
+          color: 'var(--text)',
+        }}
+      />
+
+      <div className="flex items-center gap-3 mb-4 flex-wrap">
+        <label className="flex items-center gap-2 text-sm" style={{ color: 'var(--text-muted)' }}>
+          Model
+          <select
+            value={model}
+            onChange={e => setModel(e.target.value)}
+            className="px-2 py-1 rounded border text-sm"
+            style={{
+              background: 'var(--surface)',
+              borderColor: 'var(--border)',
+              color: 'var(--text)',
+            }}
+          >
+            <option value="claude-sonnet-4-6">Sonnet 4.6</option>
+            <option value="claude-opus-4-8">Opus 4.8</option>
+            <option value="claude-haiku-4-5">Haiku 4.5</option>
+          </select>
+        </label>
+
+        <button
+          onClick={handleScore}
+          disabled={loading || !text.trim()}
+          className="px-4 py-1.5 rounded text-sm font-medium transition-opacity"
+          style={{
+            background: 'var(--accent)',
+            color: '#fff',
+            opacity: (loading || !text.trim()) ? 0.5 : 1,
+            cursor: (loading || !text.trim()) ? 'not-allowed' : 'pointer',
+          }}
+        >
+          {loading ? 'Scoring…' : 'Score'}
+        </button>
+      </div>
+
+      {error && (
+        <div className="mb-4 p-3 rounded text-sm" style={{ background: '#fee2e2', color: '#991b1b' }}>
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="space-y-4">
+          {/* Score row */}
+          <div className="flex items-center gap-4 flex-wrap">
+            <div
+              className="px-4 py-2 rounded-lg text-center font-bold text-2xl"
+              style={{ background: scoreBg(result.deterministic_score), color: scoreColor(result.deterministic_score), minWidth: '72px' }}
+            >
+              {result.deterministic_score}/10
+            </div>
+            <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
+              Deterministic score
+            </div>
+            {result.ai_review && (
+              <>
+                <div
+                  className="px-4 py-2 rounded-lg text-center font-bold text-2xl"
+                  style={{ background: scoreBg(result.ai_review.score), color: scoreColor(result.ai_review.score), minWidth: '72px' }}
+                >
+                  {result.ai_review.score}/10
+                </div>
+                <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
+                  AI score
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* AI verdict */}
+          {result.ai_review?.verdict && (
+            <p className="text-sm italic" style={{ color: 'var(--text)' }}>
+              "{result.ai_review.verdict}"
+            </p>
+          )}
+
+          {/* Check map */}
+          <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+            {Object.entries(result.checks).map(([k, v]) => {
+              const isNeg = NEGATIVE_CHECKS.has(k);
+              const pass = isNeg ? !v : v;
+              return (
+                <div
+                  key={k}
+                  className="flex items-center gap-1.5 px-2 py-1 rounded text-xs"
+                  style={{ background: pass ? '#d1fae5' : '#fee2e2', color: pass ? '#065f46' : '#991b1b' }}
+                >
+                  <span>{pass ? '✓' : '✗'}</span>
+                  <span>{CHECK_LABELS[k] ?? k}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Issues (AI) */}
+          {result.ai_review?.issues && result.ai_review.issues.length > 0 && (
+            <div>
+              <p className="text-xs font-semibold mb-1 uppercase opacity-60" style={{ color: 'var(--text-muted)' }}>
+                Issues
+              </p>
+              <ul className="list-disc list-inside space-y-0.5">
+                {result.ai_review.issues.map((iss, i) => (
+                  <li key={i} className="text-sm" style={{ color: 'var(--text)' }}>{iss}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Suggested rewrite */}
+          {result.suggested_rewrite && (
+            <div>
+              <p className="text-xs font-semibold mb-1 uppercase opacity-60" style={{ color: 'var(--text-muted)' }}>
+                Suggested rewrite
+              </p>
+              <div
+                className="rounded p-3 text-sm"
+                style={{ background: 'var(--bg)', borderLeft: '3px solid var(--accent)', color: 'var(--text)' }}
+              >
+                {result.suggested_rewrite}
+              </div>
+            </div>
+          )}
+
+          {/* Deterministic suggestions (when no AI) */}
+          {!result.ai_review && result.suggestions.length > 0 && (
+            <div>
+              <p className="text-xs font-semibold mb-1 uppercase opacity-60" style={{ color: 'var(--text-muted)' }}>
+                Suggestions
+              </p>
+              <ul className="list-disc list-inside space-y-0.5">
+                {result.suggestions.map((s, i) => (
+                  <li key={i} className="text-sm" style={{ color: 'var(--text)' }}>{s}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <p className="text-xs opacity-40" style={{ color: 'var(--text-muted)' }}>{result.note}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Main page ───────────────────────────────────────────────────────────────
 
 export default function Advisor() {
@@ -790,6 +1016,9 @@ export default function Advisor() {
       <h1 className="text-2xl font-bold mb-6" style={{ color: 'var(--text)' }}>
         Advisor
       </h1>
+
+      {/* ── Score a Draft ── */}
+      <ScoreDraftCard />
 
       {/* ── Recommendation feed ── */}
       <section className="mb-8">
