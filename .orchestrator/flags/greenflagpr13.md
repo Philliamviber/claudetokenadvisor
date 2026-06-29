@@ -1,5 +1,6 @@
 STATUS: GREEN
-Branch: advisor-v2
-SHA: 371643efce0868880f48044a3aa0e72611384248
-Tests: 117 new tests pass; 541 pass in full suite (1 pre-existing flaky mtime test unrelated to PR13)
-Handoff for PR14: classify.py exports task_type classifier + override CRUD; task_type_overrides table live; PR14 (subagent multiplier) is independent; PR15 (model rec history) depends on this PR's task_type.
+Branch: advisor-v2 | SHA: 91bd6f3
+8/8 new tests pass; 983/983 full suite pass; frontend build clean; issue #1 closed.
+api_usage table added additively; insert_api_usage helper in db.py; reviewer.py logs real spend (best-effort).
+GET /api/usage + GET /api/cost-estimate live; Stats.tsx "API Usage & Cost" section added (additive).
+PR14 can proceed — no schema conflicts; no new package dependencies introduced.
