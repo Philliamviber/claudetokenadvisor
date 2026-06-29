@@ -230,6 +230,20 @@ CREATE TABLE IF NOT EXISTS pr_runs (
 
 CREATE INDEX IF NOT EXISTS idx_pr_runs_run     ON pr_runs(run_id);
 CREATE INDEX IF NOT EXISTS idx_pr_runs_session ON pr_runs(session_id);
+
+CREATE TABLE IF NOT EXISTS api_usage (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp            TEXT NOT NULL,
+    model                TEXT NOT NULL,
+    input_tokens         INTEGER NOT NULL DEFAULT 0,
+    output_tokens        INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens    INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd             REAL,
+    source               TEXT NOT NULL DEFAULT 'review'
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage(timestamp);
 """
 
 
@@ -263,6 +277,26 @@ def _run_migrations(conn: sqlite3.Connection):
     prompts_cols2 = {row[1] for row in conn.execute("PRAGMA table_info(prompts)")}
     if "quality" not in prompts_cols2:
         conn.execute("ALTER TABLE prompts ADD COLUMN quality TEXT")
+
+    # PR13: api_usage table (additive — DDL covers new DBs; migration covers existing)
+    existing_tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "api_usage" not in existing_tables:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS api_usage (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp            TEXT NOT NULL,
+                model                TEXT NOT NULL,
+                input_tokens         INTEGER NOT NULL DEFAULT 0,
+                output_tokens        INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens    INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd             REAL,
+                source               TEXT NOT NULL DEFAULT 'review'
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage(timestamp);
+        """)
 
     conn.commit()
 
@@ -640,3 +674,32 @@ def update_command_event_error(
         """,
         (error_text, error_sig, tool_use_id),
     )
+
+
+# ---------------------------------------------------------------------------
+# api_usage insert (PR13)
+# ---------------------------------------------------------------------------
+
+def insert_api_usage(
+    conn: sqlite3.Connection,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    cost_usd: Optional[float] = None,
+    source: str = "review",
+) -> int:
+    """Insert one real API call record; returns the new row id."""
+    now = datetime.now(timezone.utc).isoformat()
+    cursor = conn.execute(
+        """
+        INSERT INTO api_usage (
+            timestamp, model, input_tokens, output_tokens,
+            cache_read_tokens, cache_creation_tokens, cost_usd, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (now, model, input_tokens, output_tokens,
+         cache_read_tokens, cache_creation_tokens, cost_usd, source),
+    )
+    return cursor.lastrowid  # type: ignore[return-value]

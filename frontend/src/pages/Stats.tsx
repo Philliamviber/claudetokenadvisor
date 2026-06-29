@@ -4,8 +4,8 @@ import {
   LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts';
-import { getStats, getWindows, getCacheEconomics, getQualityTrends } from '../api';
-import type { StatsData, Window5h, CacheEconomics, QualityTrends } from '../api';
+import { getStats, getWindows, getCacheEconomics, getQualityTrends, getApiUsage, getCostEstimate } from '../api';
+import type { StatsData, Window5h, CacheEconomics, QualityTrends, ApiUsageResponse, CostEstimateResponse } from '../api';
 import { fmtTokens, fmtCost } from '../utils';
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444'];
@@ -15,6 +15,8 @@ export default function Stats() {
   const [windows, setWindows] = useState<Window5h[]>([]);
   const [cacheEcon, setCacheEcon] = useState<CacheEconomics | null>(null);
   const [qualityTrends, setQualityTrends] = useState<QualityTrends | null>(null);
+  const [apiUsage, setApiUsage] = useState<ApiUsageResponse | null>(null);
+  const [costEstimate, setCostEstimate] = useState<CostEstimateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -27,8 +29,13 @@ export default function Stats() {
       getWindows(),
       getCacheEconomics().catch(() => null),
       getQualityTrends().catch(() => null),
+      getApiUsage().catch(() => null),
+      getCostEstimate({ window_days: 30 }).catch(() => null),
     ])
-      .then(([s, w, ce, qt]) => { setData(s); setWindows(w); setCacheEcon(ce); setQualityTrends(qt); })
+      .then(([s, w, ce, qt, au, est]) => {
+        setData(s); setWindows(w); setCacheEcon(ce); setQualityTrends(qt);
+        setApiUsage(au); setCostEstimate(est);
+      })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));
   }, [windowId]);
@@ -171,6 +178,9 @@ export default function Stats() {
 
       {/* Quality trends */}
       <QualityTrendsCard trends={qualityTrends} />
+
+      {/* API Usage & Cost (PR13) */}
+      <ApiUsageCostSection apiUsage={apiUsage} costEstimate={costEstimate} />
     </div>
   );
 }
@@ -282,6 +292,140 @@ function QualityTrendsCard({ trends }: { trends: QualityTrends | null }) {
         Only prompts scanned via the quality check are included. Run checks from Prompt Detail pages.
       </p>
     </ChartCard>
+  );
+}
+
+// ── API Usage & Cost Section (PR13 / issue #1) ────────────────────────────
+
+function ApiUsageCostSection({
+  apiUsage,
+  costEstimate,
+}: {
+  apiUsage: ApiUsageResponse | null;
+  costEstimate: CostEstimateResponse | null;
+}) {
+  return (
+    <>
+      <ChartCard title="Real API Spend (Review Calls)">
+        {apiUsage && apiUsage.totals.calls > 0 ? (
+          <>
+            <div className="flex flex-wrap gap-6 mb-4">
+              <div className="text-center">
+                <div className="text-2xl font-bold" style={{ color: 'var(--text)' }}>
+                  ${apiUsage.totals.total_cost_usd.toFixed(4)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>total spend</div>
+              </div>
+              <div className="text-center">
+                <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+                  {apiUsage.totals.calls}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>review calls</div>
+              </div>
+              <div className="text-center">
+                <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+                  {fmtTokens(apiUsage.totals.total_tokens)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>tokens</div>
+              </div>
+            </div>
+            {apiUsage.over_time.length > 0 && (
+              <ResponsiveContainer width="100%" height={200}>
+                <BarChart data={apiUsage.over_time}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis dataKey="date" tick={{ fontSize: 10 }} />
+                  <YAxis tickFormatter={(v: unknown) => `$${(v as number).toFixed(3)}`} tick={{ fontSize: 10 }} />
+                  <Tooltip formatter={(v: unknown) => [`$${(v as number).toFixed(4)}`, 'Spend']} />
+                  <Bar dataKey="total_cost_usd" fill={COLORS[1]} name="Spend USD" />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+            {apiUsage.by_model.length > 0 && (
+              <div className="mt-4 space-y-1">
+                {apiUsage.by_model.map(m => (
+                  <div key={m.model} className="flex justify-between text-sm" style={{ color: 'var(--text)' }}>
+                    <span className="truncate max-w-xs">{m.model}</span>
+                    <span>${m.total_cost_usd.toFixed(4)} · {m.calls} call{m.calls !== 1 ? 's' : ''}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="mt-3 text-xs" style={{ color: 'var(--text-muted)' }}>{apiUsage.note}</p>
+          </>
+        ) : (
+          <div className="py-8 text-center">
+            <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+              No real API calls logged yet. Trigger a prompt review to start tracking spend.
+            </p>
+          </div>
+        )}
+      </ChartCard>
+
+      <ChartCard title="Notional Cost Estimate (30-day window)">
+        {costEstimate ? (
+          <>
+            <div className="flex flex-wrap gap-6 mb-4">
+              <div className="text-center">
+                <div className="text-2xl font-bold" style={{ color: 'var(--text)' }}>
+                  ${costEstimate.basis.total_cost_usd.toFixed(4)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  last {costEstimate.basis.window_days}d estimate
+                </div>
+              </div>
+              <div className="text-center">
+                <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+                  ${costEstimate.projection.daily_usd.toFixed(4)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>daily avg</div>
+              </div>
+              <div className="text-center">
+                <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+                  ${costEstimate.projection.weekly_usd.toFixed(4)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>weekly proj.</div>
+              </div>
+              <div className="text-center">
+                <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+                  ${costEstimate.projection.monthly_usd.toFixed(4)}
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>monthly proj.</div>
+              </div>
+            </div>
+            {costEstimate.by_model.length > 0 && (
+              <div className="mb-4 space-y-1">
+                <div className="text-xs font-medium mb-1" style={{ color: 'var(--text-muted)' }}>By model</div>
+                {costEstimate.by_model.map(m => (
+                  <div key={m.model} className="flex justify-between text-sm" style={{ color: 'var(--text)' }}>
+                    <span className="truncate max-w-xs">{m.model}</span>
+                    <span>${m.cost_usd.toFixed(4)} · {fmtTokens(m.tokens)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {costEstimate.by_workspace.length > 0 && (
+              <div className="mb-4 space-y-1">
+                <div className="text-xs font-medium mb-1" style={{ color: 'var(--text-muted)' }}>By workspace</div>
+                {costEstimate.by_workspace.slice(0, 5).map(w => (
+                  <div key={w.repo} className="flex justify-between text-sm" style={{ color: 'var(--text)' }}>
+                    <span className="truncate max-w-xs">{w.repo}</span>
+                    <span>${w.cost_usd.toFixed(4)} · {fmtTokens(w.tokens)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {costEstimate.ai_narrative && (
+              <div className="mt-3 p-3 rounded text-sm" style={{ background: 'var(--bg)', color: 'var(--text)' }}>
+                {costEstimate.ai_narrative}
+              </div>
+            )}
+            <p className="mt-3 text-xs" style={{ color: 'var(--text-muted)' }}>{costEstimate.note}</p>
+          </>
+        ) : (
+          <Empty />
+        )}
+      </ChartCard>
+    </>
   );
 }
 

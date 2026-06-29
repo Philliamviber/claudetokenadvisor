@@ -214,6 +214,40 @@ def run_review(
         if not isinstance(score, int) or not (1 <= score <= 10):
             result["score"] = max(1, min(10, int(score or 5)))
 
+        # Log real API usage to api_usage table (best-effort — never breaks review)
+        try:
+            from .db import get_conn, insert_api_usage  # noqa: PLC0415
+            from .pricing import compute_turn_cost      # noqa: PLC0415
+            usage = response.usage
+            in_tok  = getattr(usage, "input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            cr_tok  = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cc_tok  = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cost = compute_turn_cost(
+                model=review_model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_input_tokens=cr_tok,
+                ephemeral_5m_input_tokens=cc_tok,
+            )
+            _conn = get_conn()
+            try:
+                insert_api_usage(
+                    _conn,
+                    model=review_model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cr_tok,
+                    cache_creation_tokens=cc_tok,
+                    cost_usd=cost,
+                    source="review",
+                )
+                _conn.commit()
+            finally:
+                _conn.close()
+        except Exception as _log_err:  # noqa: BLE001
+            logger.warning("api_usage logging failed (non-fatal): %s", _log_err)
+
         # Persist to DB
         _save_review(prompt_uuid, review_model, result, raw_text)
         return result, None

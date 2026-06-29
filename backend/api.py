@@ -2431,6 +2431,206 @@ def get_run_failures_route(run_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Real API Usage & Cost Estimate (PR13 / issue #1)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/usage")
+def get_api_usage():
+    """
+    PR13 — Actual API spend from real review calls logged in api_usage.
+
+    Returns:
+      over_time: daily buckets {date, total_cost_usd, total_tokens, calls}
+      by_model:  per-model {model, total_cost_usd, total_tokens, calls}
+      totals:    {total_cost_usd, total_tokens, calls}
+    All values come from real Anthropic API calls — not notional estimates.
+    """
+    conn = get_conn()
+    try:
+        over_time_rows = conn.execute(
+            """
+            SELECT DATE(timestamp) AS date,
+                   COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+                   COUNT(*) AS calls
+            FROM api_usage
+            GROUP BY DATE(timestamp)
+            ORDER BY date ASC
+            """
+        ).fetchall()
+
+        by_model_rows = conn.execute(
+            """
+            SELECT model,
+                   COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+                   COUNT(*) AS calls
+            FROM api_usage
+            GROUP BY model
+            ORDER BY total_cost_usd DESC
+            """
+        ).fetchall()
+
+        totals_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+                   COUNT(*) AS calls
+            FROM api_usage
+            """
+        ).fetchone()
+
+        return {
+            "over_time": _rows_to_list(over_time_rows),
+            "by_model":  _rows_to_list(by_model_rows),
+            "totals":    _row_to_dict(totals_row) if totals_row else {"total_cost_usd": 0.0, "total_tokens": 0, "calls": 0},
+            "note": "Real Anthropic API spend from on-demand review calls only.",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/cost-estimate")
+def get_cost_estimate(
+    window_days: int = Query(30, ge=1, le=365),
+    review: bool = Query(False),
+):
+    """
+    PR13 — Cost estimate from transcript tokens × real pricing.json rates.
+
+    Returns:
+      basis: {window_days, total_tokens, total_cost_usd, daily_avg_cost_usd}
+      projection: {daily_usd, weekly_usd, monthly_usd}
+      by_model:   per-model {model, tokens, cost_usd}
+      by_workspace: per-repo {repo, tokens, cost_usd}
+      ai_narrative: plain-English summary when review=true and API key configured;
+                    null otherwise (never raises).
+    All values are notional estimates.
+    """
+    from .pricing import compute_turn_cost, _rates  # noqa: PLC0415
+    import json as _json  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+        rates = _rates()
+
+        # Per-model token totals from transcript prompts
+        model_rows = conn.execute(
+            """
+            SELECT p.model,
+                   COALESCE(SUM(p.total_input_tokens), 0)            AS input_tok,
+                   COALESCE(SUM(p.total_output_tokens), 0)           AS output_tok,
+                   COALESCE(SUM(p.total_cache_read_tokens), 0)       AS cr_tok,
+                   COALESCE(SUM(p.total_cache_write_5m_tokens), 0)   AS cw5_tok,
+                   COALESCE(SUM(p.total_cache_write_1h_tokens), 0)   AS cw1_tok
+            FROM prompts p
+            JOIN sessions s ON s.session_id = p.session_id
+            WHERE p.timestamp >= ? AND s.is_lifecycle = 0 AND p.model IS NOT NULL
+            GROUP BY p.model
+            ORDER BY input_tok + output_tok DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        by_model = []
+        total_cost = 0.0
+        total_tokens = 0
+        for r in model_rows:
+            m = r["model"]
+            inp = r["input_tok"]
+            out = r["output_tok"]
+            cr  = r["cr_tok"]
+            cw5 = r["cw5_tok"]
+            cw1 = r["cw1_tok"]
+            tok = inp + out + cr + cw5 + cw1
+            cost = compute_turn_cost(
+                model=m,
+                input_tokens=inp,
+                output_tokens=out,
+                cache_read_input_tokens=cr,
+                ephemeral_5m_input_tokens=cw5,
+                ephemeral_1h_input_tokens=cw1,
+            ) or 0.0
+            total_tokens += tok
+            total_cost   += cost
+            by_model.append({"model": m, "tokens": tok, "cost_usd": round(cost, 6)})
+
+        # Per-workspace (repo_name from events)
+        repo_rows = conn.execute(
+            """
+            SELECT e.repo_name AS repo,
+                   COALESCE(SUM(e.input_tokens + e.output_tokens +
+                       e.cache_read_input_tokens + e.cache_write_5m_tokens +
+                       e.cache_write_1h_tokens), 0) AS tokens,
+                   COALESCE(SUM(e.notional_cost), 0.0) AS cost_usd
+            FROM events e
+            JOIN sessions s ON s.session_id = e.session_id
+            WHERE e.timestamp >= ?
+              AND s.is_lifecycle = 0
+              AND e.event_type = 'assistant'
+              AND e.repo_name IS NOT NULL
+            GROUP BY e.repo_name
+            ORDER BY tokens DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+        by_workspace = [dict(r) for r in repo_rows]
+
+        daily_avg = total_cost / window_days if window_days else 0.0
+        projection = {
+            "daily_usd":   round(daily_avg, 6),
+            "weekly_usd":  round(daily_avg * 7, 6),
+            "monthly_usd": round(daily_avg * 30, 6),
+        }
+
+        ai_narrative = None
+        if review:
+            try:
+                from .reviewer import _get_client  # noqa: PLC0415
+                cl = _get_client()
+                summary_text = (
+                    f"Over the last {window_days} days, transcript tokens totalled "
+                    f"{total_tokens:,} across {len(by_model)} model(s), "
+                    f"estimated notional cost ${total_cost:.4f}. "
+                    f"Daily average ${daily_avg:.4f}, projected monthly ${projection['monthly_usd']:.4f}. "
+                    f"Top models: {', '.join(b['model'] for b in by_model[:3])}. "
+                    f"Top workspaces: {', '.join(b['repo'] for b in by_workspace[:3])}."
+                )
+                resp = cl.messages.create(
+                    model="claude-haiku-4-5",
+                    max_tokens=256,
+                    messages=[{
+                        "role": "user",
+                        "content": (
+                            f"Summarize this Claude Code cost data in 2-3 sentences "
+                            f"with one specific optimization tip:\n{summary_text}"
+                        ),
+                    }],
+                )
+                ai_narrative = resp.content[0].text if resp.content else None
+            except Exception as _ai_err:  # noqa: BLE001
+                logger.warning("Cost-estimate AI narrative failed (non-fatal): %s", _ai_err)
+                ai_narrative = None
+
+        return {
+            "basis": {
+                "window_days":        window_days,
+                "total_tokens":       total_tokens,
+                "total_cost_usd":     round(total_cost, 6),
+                "daily_avg_cost_usd": round(daily_avg, 6),
+            },
+            "projection":    projection,
+            "by_model":      by_model,
+            "by_workspace":  by_workspace,
+            "ai_narrative":  ai_narrative,
+            "note": "Notional estimates from transcript tokens × pricing.json rates.",
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

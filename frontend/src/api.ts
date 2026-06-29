@@ -584,6 +584,75 @@ export interface RunFailuresResponse {
 export const getRunFailures = (run_id: string) =>
   api.get<RunFailuresResponse>(`/runs/${run_id}/failures`).then(r => r.data);
 
+// ── API Usage & Cost Estimate (PR13 / issue #1) ───────────────────────────
+
+export interface ApiUsageDay {
+  date: string;
+  total_cost_usd: number;
+  total_tokens: number;
+  calls: number;
+}
+
+export interface ApiUsageByModel {
+  model: string;
+  total_cost_usd: number;
+  total_tokens: number;
+  calls: number;
+}
+
+export interface ApiUsageTotals {
+  total_cost_usd: number;
+  total_tokens: number;
+  calls: number;
+}
+
+export interface ApiUsageResponse {
+  over_time: ApiUsageDay[];
+  by_model: ApiUsageByModel[];
+  totals: ApiUsageTotals;
+  note: string;
+}
+
+export interface CostEstimateBasis {
+  window_days: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  daily_avg_cost_usd: number;
+}
+
+export interface CostEstimateProjection {
+  daily_usd: number;
+  weekly_usd: number;
+  monthly_usd: number;
+}
+
+export interface CostEstimateByModel {
+  model: string;
+  tokens: number;
+  cost_usd: number;
+}
+
+export interface CostEstimateByWorkspace {
+  repo: string;
+  tokens: number;
+  cost_usd: number;
+}
+
+export interface CostEstimateResponse {
+  basis: CostEstimateBasis;
+  projection: CostEstimateProjection;
+  by_model: CostEstimateByModel[];
+  by_workspace: CostEstimateByWorkspace[];
+  ai_narrative: string | null;
+  note: string;
+}
+
+export const getApiUsage = () =>
+  api.get<ApiUsageResponse>('/api/usage').then(r => r.data);
+
+export const getCostEstimate = (params?: { window_days?: number; review?: boolean }) =>
+  api.get<CostEstimateResponse>('/api/cost-estimate', { params }).then(r => r.data);
+
 // ── CSV export ─────────────────────────────────────────────────────────────
 
 export type ExportScope =
