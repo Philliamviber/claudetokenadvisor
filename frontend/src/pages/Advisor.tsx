@@ -9,12 +9,17 @@ import {
   getCostByTask,
   getCostByRepo,
   getExportUrl,
+  getRuns,
+  getRunEfficiency,
 } from '../api';
 import type {
   Recommendation,
   WeeklyForecast,
   CostByTaskRow,
   CostByRepoRow,
+  OrchestratorRun,
+  RunEfficiency,
+  EfficiencyRankedPr,
 } from '../api';
 import { fmtCost, fmtTokens, fmtDate, fmtDuration } from '../utils';
 
@@ -291,6 +296,173 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
+// ── Efficiency score badge ──────────────────────────────────────────────────
+
+function ScoreBadge({ score }: { score: number }) {
+  const bg =
+    score >= 7.5 ? '#d1fae5' :
+    score >= 5.0 ? '#fef3c7' :
+    '#fee2e2';
+  const text =
+    score >= 7.5 ? '#065f46' :
+    score >= 5.0 ? '#92400e' :
+    '#991b1b';
+  return (
+    <span
+      className="inline-block px-2 py-0.5 rounded font-semibold text-xs"
+      style={{ background: bg, color: text }}
+    >
+      {score.toFixed(1)}
+    </span>
+  );
+}
+
+// ── Efficiency rankings panel ───────────────────────────────────────────────
+
+function EfficiencyPanel() {
+  const [runs, setRuns] = useState<OrchestratorRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string>('');
+  const [efficiency, setEfficiency] = useState<RunEfficiency | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    getRuns()
+      .then(r => {
+        setRuns(r);
+        if (r.length > 0) setSelectedRunId(r[0].run_id);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRunId) return;
+    setLoading(true);
+    setError(null);
+    getRunEfficiency(selectedRunId)
+      .then(d => { setEfficiency(d); })
+      .catch(e => { setError(String(e)); })
+      .finally(() => setLoading(false));
+  }, [selectedRunId]);
+
+  const flagLabel = (pr: EfficiencyRankedPr) => {
+    const f = pr.flag_status || pr.status || '—';
+    const color =
+      f === 'GREEN' || f === 'success' ? '#065f46' :
+      f === 'RED'   || f === 'redflag' ? '#991b1b' :
+      '#92400e';
+    return <span style={{ color }} className="font-mono text-xs">{f}</span>;
+  };
+
+  return (
+    <div
+      className="rounded-lg border p-5"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+        <h2 className="text-base font-semibold" style={{ color: 'var(--text)' }}>
+          Run Efficiency Rankings
+        </h2>
+        {runs.length > 0 && (
+          <select
+            value={selectedRunId}
+            onChange={e => setSelectedRunId(e.target.value)}
+            className="px-2 py-1 rounded border text-xs"
+            style={{
+              background: 'var(--surface)',
+              borderColor: 'var(--border)',
+              color: 'var(--text)',
+            }}
+          >
+            {runs.slice(0, 20).map(r => (
+              <option key={r.run_id} value={r.run_id}>
+                {r.repo ?? r.run_id.slice(0, 12)} — {r.start_time?.slice(0, 10) ?? '?'}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {error && (
+        <p className="text-sm py-2" style={{ color: '#991b1b' }}>{error}</p>
+      )}
+      {loading && (
+        <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+          Loading efficiency data…
+        </p>
+      )}
+
+      {!loading && efficiency && efficiency.ranked.length === 0 && (
+        <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+          No PR data for this run.
+        </p>
+      )}
+
+      {!loading && efficiency && efficiency.ranked.length > 0 && (
+        <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                  {['PR', 'Score', 'Cost', 'Tokens', 'Runtime', 'Loops', 'Cache%', 'Flag', 'Flags'].map(h => (
+                    <th key={h} className="text-left py-1 pr-3 opacity-60 font-medium">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {efficiency.ranked.map(pr => (
+                  <tr
+                    key={pr.pr_number}
+                    style={{ borderBottom: '1px solid var(--border)' }}
+                  >
+                    <td className="py-1.5 pr-3 font-mono">PR{pr.pr_number}</td>
+                    <td className="py-1.5 pr-3"><ScoreBadge score={pr.efficiency_score} /></td>
+                    <td className="py-1.5 pr-3">{pr.notional_cost != null ? `$${pr.notional_cost.toFixed(4)}` : '—'}</td>
+                    <td className="py-1.5 pr-3">{pr.total_tokens != null ? pr.total_tokens.toLocaleString() : '—'}</td>
+                    <td className="py-1.5 pr-3">{pr.runtime_minutes != null ? `${pr.runtime_minutes.toFixed(1)}m` : '—'}</td>
+                    <td className="py-1.5 pr-3">{pr.loop_count ?? '—'}</td>
+                    <td className="py-1.5 pr-3">{pr.cache_hit_ratio != null ? `${(pr.cache_hit_ratio * 100).toFixed(0)}%` : '—'}</td>
+                    <td className="py-1.5 pr-3">{flagLabel(pr)}</td>
+                    <td className="py-1.5 pr-3">
+                      {pr.is_expensive && (
+                        <span className="mr-1 px-1 rounded text-xs" style={{ background: '#fee2e2', color: '#991b1b' }}>$$</span>
+                      )}
+                      {pr.is_inefficient && (
+                        <span className="px-1 rounded text-xs" style={{ background: '#fef3c7', color: '#92400e' }}>low</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Rationale for bottom-scorers */}
+          {efficiency.ranked
+            .filter(pr => pr.efficiency_score < 5.0 || pr.is_expensive || pr.is_inefficient)
+            .slice(0, 3)
+            .map(pr => (
+              <div
+                key={pr.pr_number}
+                className="mt-3 p-3 rounded text-xs"
+                style={{ background: 'var(--bg)', borderLeft: '3px solid #fde68a', color: 'var(--text)' }}
+              >
+                <span className="font-semibold">PR{pr.pr_number}</span>{' '}
+                <ScoreBadge score={pr.efficiency_score} />{' '}
+                <span className="opacity-70 ml-2">{pr.rationale}</span>
+              </div>
+            ))
+          }
+
+          <p className="mt-3 text-xs opacity-40" style={{ color: 'var(--text)' }}>
+            {efficiency.note}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 // ── Main page ───────────────────────────────────────────────────────────────
 
 export default function Advisor() {
@@ -538,6 +710,9 @@ export default function Advisor() {
                 <Empty />
               )}
             </ChartCard>
+
+            {/* Efficiency rankings */}
+            <EfficiencyPanel />
           </div>
         )}
       </section>

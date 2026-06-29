@@ -1961,7 +1961,9 @@ def list_runs():
 
 @app.get("/runs/{run_id}")
 def get_run(run_id: str):
-    """FR-002/FR-009 — Parent run + child pr_runs with outcome metrics."""
+    """FR-002/FR-008/FR-009 — Parent run + child pr_runs with outcome metrics and efficiency flags."""
+    from .efficiency import compute_run_efficiency  # noqa: PLC0415
+
     conn = get_conn()
     try:
         run_row = conn.execute(
@@ -2001,11 +2003,70 @@ def get_run(run_id: str):
         pr_session_ids = [pr["session_id"] for pr in pr_list if pr.get("session_id")]
         cache_econ = _compute_cache_economics(conn, session_ids=pr_session_ids)
 
+        # FR-008: enrich pr_runs with efficiency outlier flags
+        scored_map: dict[int, dict] = {
+            s["pr_number"]: s
+            for s in compute_run_efficiency(conn, run_id)
+        }
+        for pr in pr_list:
+            scored = scored_map.get(pr["pr_number"], {})
+            pr["efficiency_score"] = scored.get("efficiency_score") or pr.get("efficiency_score")
+            pr["is_expensive"]    = scored.get("is_expensive", False)
+            pr["is_inefficient"]  = scored.get("is_inefficient", False)
+
         return {
             "run":     _row_to_dict(run_row),
             "pr_runs": pr_list,
             "outcomes": outcomes,
             "cache_economics": cache_econ,
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/runs/{run_id}/efficiency")
+def get_run_efficiency(run_id: str, persist: bool = Query(False)):
+    """
+    FR-008 — Efficiency rankings for all PRs in a run.
+
+    Returns PRs ranked best-first (highest efficiency_score first), each with:
+      pr_number, efficiency_score (1-10), is_expensive, is_inefficient,
+      notional_cost, total_tokens, runtime_minutes, loop_count,
+      cache_hit_ratio, review_score, flag_status, status, rationale.
+
+    Also returns outlier summaries (top-3 expensive, bottom-3 inefficient pr_numbers).
+
+    persist=true: writes computed efficiency_score back to pr_runs.efficiency_score.
+    Notional values are estimates — advisory only.
+    """
+    from .efficiency import compute_run_efficiency, populate_efficiency_for_run  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        run_row = conn.execute(
+            "SELECT run_id FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        ranked = compute_run_efficiency(conn, run_id)
+
+        if persist:
+            populate_efficiency_for_run(conn, run_id)
+            conn.commit()
+
+        top_expensive    = [r["pr_number"] for r in ranked if r["is_expensive"]]
+        least_efficient  = [r["pr_number"] for r in sorted(ranked, key=lambda r: r["efficiency_score"])
+                            if r["is_inefficient"]]
+
+        return {
+            "run_id":  run_id,
+            "ranked":  ranked,
+            "outliers": {
+                "top_expensive":   top_expensive,
+                "least_efficient": least_efficient,
+            },
+            "note": "Efficiency scores are 1–10 (higher is better). Notional values are estimates — advisory only.",
         }
     finally:
         conn.close()

@@ -255,11 +255,41 @@ export interface RunDetail {
   cache_economics?: CacheEconomics;
 }
 
+export interface EfficiencyRankedPr {
+  pr_number: number;
+  session_id: string | null;
+  efficiency_score: number;
+  is_expensive: boolean;
+  is_inefficient: boolean;
+  notional_cost: number | null;
+  total_tokens: number | null;
+  runtime_minutes: number | null;
+  loop_count: number | null;
+  cache_hit_ratio: number | null;
+  review_score: number | null;
+  flag_status: string | null;
+  status: string | null;
+  outcome: number;
+  rationale: string;
+}
+
+export interface RunEfficiency {
+  run_id: string;
+  ranked: EfficiencyRankedPr[];
+  outliers: {
+    top_expensive: number[];
+    least_efficient: number[];
+  };
+  note: string;
+}
+
 // ── API helpers ────────────────────────────────────────────────────────────
 
 export const getWindows = () => api.get<{ windows: Window5h[] }>('/windows').then(r => r.data.windows);
 export const getRuns = () => api.get<{ runs: OrchestratorRun[] }>('/runs').then(r => r.data.runs);
 export const getRunDetail = (run_id: string) => api.get<RunDetail>(`/runs/${run_id}`).then(r => r.data);
+export const getRunEfficiency = (run_id: string) =>
+  api.get<RunEfficiency>(`/runs/${run_id}/efficiency`).then(r => r.data);
 export const getSessions = (params?: { include_lifecycle?: boolean }) =>
   api.get<{ sessions: CCSession[] }>('/sessions', { params }).then(r => r.data.sessions);
 export const getPrompts = (params?: { window_id?: string; session_id?: string }) =>

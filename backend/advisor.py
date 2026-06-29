@@ -754,6 +754,64 @@ def rule_cache_economics(
     )
 
 
+def rule_pr_efficiency(
+    *,
+    run_id: str,
+    pr_number: int,
+    efficiency_score: float,
+    rationale: str,
+    is_expensive: bool = False,
+    is_inefficient: bool = False,
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """
+    FR-008 — Emit an advisory recommendation for a poorly-scoring PR
+    (efficiency_score < 4.0) or one flagged as top-3 expensive/inefficient.
+
+    Returns None when the PR is performing adequately (score ≥ 4.0 and
+    neither expensive nor inefficient flag is set).
+    Notional values are estimates.
+    """
+    if efficiency_score >= 4.0 and not is_expensive and not is_inefficient:
+        return None
+
+    severity = "warning" if efficiency_score < 4.0 else "info"
+    if is_expensive and is_inefficient:
+        severity = "warning"
+
+    flags: list[str] = []
+    if is_expensive:
+        flags.append("top-3 expensive")
+    if is_inefficient:
+        flags.append("bottom-3 efficient")
+    flag_str = f" ({', '.join(flags)})" if flags else ""
+
+    return Recommendation(
+        session_id=session_id,
+        severity=severity,
+        type="pr_efficiency_low",
+        message=(
+            f"PR{pr_number} efficiency score {efficiency_score}/10{flag_str}. {rationale}"
+        ),
+        reason=rationale,
+        evidence=json.dumps({
+            "run_id": run_id,
+            "pr_number": pr_number,
+            "efficiency_score": efficiency_score,
+            "is_expensive": is_expensive,
+            "is_inefficient": is_inefficient,
+        }),
+        suggested_action=(
+            "Review cost, loop count, and runtime for this PR. "
+            "Consider tighter scope, fewer fix-cycles, and longer cache reuse. "
+            "Notional values are estimates — advisory only."
+        ),
+        estimated_benefit=(
+            "Reducing the lowest-efficiency PRs improves overall run cost-effectiveness."
+        ),
+    )
+
+
 def compute_compact_clear_split_verdict(
     peak_context_tokens: int,
     repo_names: list[str],
