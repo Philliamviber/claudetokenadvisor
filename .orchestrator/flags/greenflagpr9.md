@@ -1,7 +1,6 @@
 STATUS: GREEN
-Branch: advisor-v2 | SHA: 8903d83
-Routes: GET /recommendations/feed (deduped, severity-ordered) + POST /recommendations/{id}/acknowledge (hides from feed).
-Dedup: CTE groups by (session_id, type), keeps MAX(id) per pair within window_hours (default 24h).
-Fields: severity, reason, evidence, suggested_action all present on every item.
-Tests: 20 in backend/tests/test_feed.py (dedup, ordering, ack lifecycle, time window, fields).
-PR10 note: call save_recommendation() from burn-forecast rules; items appear in feed immediately.
+Branch: advisor-v2, SHA: 5c00181
+27 new tests pass; 932 total pass (0 regressions).
+GET /runs/{run_id}/model-recommendations returns per_pr with task_type, recommended_model, actual_model, has_mismatch, potential_savings_usd.
+Issue #14 CLOSED.
+PR10: model_rec.get_run_model_recommendations(conn, run_id) importable; by-task route accepts run_id param.
