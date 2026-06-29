@@ -812,6 +812,61 @@ def rule_pr_efficiency(
     )
 
 
+def rule_boilerplate_savings(
+    *,
+    top_sections: list[dict],
+    total_saving_tokens: int,
+    total_saving_usd: float,
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """
+    FR-014 — Emit an advisory recommendation when repeated boilerplate sections
+    are found across prompts and the estimated token saving is material (≥ 200 tokens).
+
+    Returns None when no meaningful saving is available.
+    All cost figures are notional estimates.
+    """
+    if total_saving_tokens < 200 or not top_sections:
+        return None
+
+    top = top_sections[0]
+    move_to = top.get("move_to", "shared prompt prefix")
+    occ = top.get("occurrences", 0)
+    top_tokens = top.get("repeated_token_count", 0)
+
+    return Recommendation(
+        session_id=session_id,
+        severity="info",
+        type="boilerplate_savings",
+        message=(
+            f"Repeated boilerplate detected across prompts. "
+            f"Top section appears {occ}× ({top_tokens:,} tokens repeated). "
+            f"Est. saving: {total_saving_tokens:,} tokens / ${total_saving_usd:.4f} notional."
+        ),
+        reason=(
+            f"Sections repeated across multiple prompts waste tokens on every call. "
+            f"Moving shared content to {move_to} or a shared prefix eliminates the repetition."
+        ),
+        evidence=json.dumps({
+            "total_saving_tokens": total_saving_tokens,
+            "total_saving_usd": total_saving_usd,
+            "section_count": len(top_sections),
+            "top_hash": top.get("hash"),
+            "top_occurrences": occ,
+            "top_move_to": move_to,
+        }),
+        suggested_action=(
+            f"Move the top repeated section to {move_to}. "
+            "Common candidates: role/persona headers, shared instructions, "
+            "project context blocks repeated in every orchestrator prompt."
+        ),
+        estimated_benefit=(
+            f"Est. {total_saving_tokens:,} tokens / ${total_saving_usd:.4f} saved per run "
+            "(notional — advisory only)."
+        ),
+    )
+
+
 def compute_compact_clear_split_verdict(
     peak_context_tokens: int,
     repo_names: list[str],

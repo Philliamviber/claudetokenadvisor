@@ -528,6 +528,33 @@ export interface RunModelRecsResponse {
 export const getRunModelRecs = (run_id: string) =>
   api.get<RunModelRecsResponse>(`/runs/${run_id}/model-recommendations`).then(r => r.data);
 
+// ── Boilerplate dedup advisor (FR-014) ────────────────────────────────────
+
+export interface BoilerplateSection {
+  hash: string;
+  occurrences: number;
+  repeated_token_count: number;
+  sample_text: string;
+  move_to: string;
+  estimated_saving_tokens: number;
+  estimated_saving_usd: number;
+}
+
+export interface BoilerplateResponse {
+  sections: BoilerplateSection[];
+  count: number;
+  total_estimated_saving_tokens: number;
+  total_estimated_saving_usd: number;
+  note: string;
+}
+
+export const getBoilerplate = (min_occurrences = 2) =>
+  api
+    .get<BoilerplateResponse>('/advisor/boilerplate', {
+      params: { min_occurrences, emit_recommendation: false },
+    })
+    .then(r => r.data);
+
 // ── CSV export ─────────────────────────────────────────────────────────────
 
 export type ExportScope =

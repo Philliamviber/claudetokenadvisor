@@ -2328,6 +2328,58 @@ def get_cache_economics(emit_recommendations: bool = Query(True)):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Boilerplate deduplication advisor (FR-014, PR10)
+# ---------------------------------------------------------------------------
+
+@app.get("/advisor/boilerplate")
+def get_boilerplate(
+    min_occurrences: int = Query(2, ge=2),
+    emit_recommendation: bool = Query(True),
+):
+    """
+    FR-014 — Detect repeated boilerplate sections across prompts.
+
+    Returns sections ranked by estimated_saving_tokens DESC, each with:
+      hash, occurrences, repeated_token_count, sample_text,
+      move_to (suggested target: CLAUDE.md / plan.md / shared prompt prefix),
+      estimated_saving_tokens, estimated_saving_usd.
+
+    When emit_recommendation=true (default): persists an info-level feed
+    recommendation if the total saving is ≥ 200 tokens.
+
+    All cost values are notional estimates — advisory only.
+    """
+    from .dedup import find_repeated_sections  # noqa: PLC0415
+    from .advisor import rule_boilerplate_savings, save_recommendation  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        sections = find_repeated_sections(conn, min_occurrences=min_occurrences)
+        total_saving_tokens = sum(s["estimated_saving_tokens"] for s in sections)
+        total_saving_usd = round(sum(s["estimated_saving_usd"] for s in sections), 6)
+
+        if emit_recommendation:
+            rec = rule_boilerplate_savings(
+                top_sections=sections,
+                total_saving_tokens=total_saving_tokens,
+                total_saving_usd=total_saving_usd,
+            )
+            if rec:
+                save_recommendation(conn, rec)
+                conn.commit()
+
+        return {
+            "sections": sections,
+            "count": len(sections),
+            "total_estimated_saving_tokens": total_saving_tokens,
+            "total_estimated_saving_usd": total_saving_usd,
+            "note": "Notional estimates only — advisory. Move shared sections to reduce repeated token cost.",
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

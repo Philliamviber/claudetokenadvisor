@@ -12,6 +12,7 @@ import {
   getRuns,
   getRunEfficiency,
   getRunModelRecs,
+  getBoilerplate,
 } from '../api';
 import type {
   Recommendation,
@@ -23,6 +24,8 @@ import type {
   EfficiencyRankedPr,
   RunModelRecsResponse,
   PrModelRec,
+  BoilerplateSection,
+  BoilerplateResponse,
 } from '../api';
 import { fmtCost, fmtTokens, fmtDate, fmtDuration } from '../utils';
 
@@ -576,6 +579,141 @@ function EfficiencyPanel() {
   );
 }
 
+// ── Boilerplate dedup panel (FR-014) ────────────────────────────────────────
+
+function BoilerplatePanel() {
+  const [data, setData] = useState<BoilerplateResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLoading(true);
+    getBoilerplate(2)
+      .then(d => setData(d))
+      .catch(e => setError(String(e)))
+      .finally(() => setLoading(false));
+  }, []);
+
+  return (
+    <div
+      className="rounded-lg border p-5"
+      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+        <h2 className="text-base font-semibold" style={{ color: 'var(--text)' }}>
+          Prompt Boilerplate Advisor
+        </h2>
+        {data && data.total_estimated_saving_tokens > 0 && (
+          <span
+            className="text-xs px-2 py-0.5 rounded font-medium"
+            style={{ background: '#fef3c7', color: '#92400e' }}
+          >
+            Est. saving: {data.total_estimated_saving_tokens.toLocaleString()} tokens
+            {data.total_estimated_saving_usd > 0 && ` / $${data.total_estimated_saving_usd.toFixed(4)}`}
+          </span>
+        )}
+      </div>
+
+      {loading && (
+        <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+          Scanning prompts for repeated boilerplate…
+        </p>
+      )}
+      {error && (
+        <p className="text-sm py-2" style={{ color: '#991b1b' }}>{error}</p>
+      )}
+
+      {!loading && data && data.sections.length === 0 && (
+        <p className="text-sm opacity-60 py-4" style={{ color: 'var(--text-muted)' }}>
+          No repeated boilerplate detected (sections repeated ≥ 2×).
+        </p>
+      )}
+
+      {!loading && data && data.sections.length > 0 && (
+        <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                  {['Occurrences', 'Tokens (total)', 'Saving (tokens)', 'Est. saving', 'Move to', ''].map(h => (
+                    <th key={h} className="text-left py-1 pr-3 opacity-60 font-medium">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {data.sections.map((sec: BoilerplateSection) => (
+                  <>
+                    <tr
+                      key={sec.hash}
+                      style={{ borderBottom: '1px solid var(--border)' }}
+                    >
+                      <td className="py-1.5 pr-3 font-mono">{sec.occurrences}×</td>
+                      <td className="py-1.5 pr-3">{fmtTokens(sec.repeated_token_count)}</td>
+                      <td className="py-1.5 pr-3">
+                        <span
+                          className="px-1.5 py-0.5 rounded font-semibold"
+                          style={{ background: '#fef3c7', color: '#92400e' }}
+                        >
+                          {fmtTokens(sec.estimated_saving_tokens)}
+                        </span>
+                      </td>
+                      <td className="py-1.5 pr-3">
+                        {sec.estimated_saving_usd > 0
+                          ? `$${sec.estimated_saving_usd.toFixed(4)}`
+                          : <span className="opacity-40">—</span>
+                        }
+                      </td>
+                      <td className="py-1.5 pr-3">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-xs"
+                          style={{ background: '#e0e7ff', color: '#3730a3' }}
+                        >
+                          {sec.move_to}
+                        </span>
+                      </td>
+                      <td className="py-1.5">
+                        <button
+                          onClick={() => setExpanded(expanded === sec.hash ? null : sec.hash)}
+                          className="text-xs underline opacity-60 hover:opacity-100"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {expanded === sec.hash ? 'hide' : 'preview'}
+                        </button>
+                      </td>
+                    </tr>
+                    {expanded === sec.hash && (
+                      <tr key={`${sec.hash}-preview`}>
+                        <td colSpan={6} className="pb-2 pt-1">
+                          <pre
+                            className="text-xs rounded p-2 whitespace-pre-wrap break-all"
+                            style={{
+                              background: 'var(--bg)',
+                              color: 'var(--text)',
+                              borderLeft: '3px solid #a5b4fc',
+                              maxHeight: '120px',
+                              overflow: 'auto',
+                            }}
+                          >
+                            {sec.sample_text}
+                          </pre>
+                        </td>
+                      </tr>
+                    )}
+                  </>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-3 text-xs opacity-40" style={{ color: 'var(--text)' }}>
+            {data.note}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 // ── Main page ───────────────────────────────────────────────────────────────
 
 export default function Advisor() {
@@ -826,6 +964,9 @@ export default function Advisor() {
 
             {/* Efficiency rankings */}
             <EfficiencyPanel />
+
+            {/* Boilerplate dedup advisor */}
+            <BoilerplatePanel />
           </div>
         )}
       </section>
