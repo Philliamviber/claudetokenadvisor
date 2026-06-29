@@ -1737,7 +1737,7 @@ def list_runs():
 
 @app.get("/runs/{run_id}")
 def get_run(run_id: str):
-    """FR-002 — Parent run + child pr_runs with cost, tokens, runtime, review_score."""
+    """FR-002/FR-009 — Parent run + child pr_runs with outcome metrics."""
     conn = get_conn()
     try:
         run_row = conn.execute(
@@ -1751,9 +1751,33 @@ def get_run(run_id: str):
             (run_id,),
         ).fetchall()
 
+        pr_list = _rows_to_list(pr_rows)
+
+        # Outcome metrics
+        counts: dict[str, int] = {"success": 0, "redflag": 0, "blocked": 0, "unknown": 0}
+        cost_success = 0.0
+        cost_failed  = 0.0
+        for pr in pr_list:
+            st = pr.get("status") or "unknown"
+            counts[st] = counts.get(st, 0) + 1
+            c = pr.get("notional_cost") or 0.0
+            if st == "success":
+                cost_success += c
+            elif st == "redflag":
+                cost_failed += c
+
+        n_success = counts["success"]
+        n_failed  = counts["redflag"]
+        outcomes = {
+            "counts": counts,
+            "cost_per_successful_pr": round(cost_success / n_success, 6) if n_success else None,
+            "cost_per_failed_pr":     round(cost_failed  / n_failed,  6) if n_failed  else None,
+        }
+
         return {
             "run":     _row_to_dict(run_row),
-            "pr_runs": _rows_to_list(pr_rows),
+            "pr_runs": pr_list,
+            "outcomes": outcomes,
         }
     finally:
         conn.close()

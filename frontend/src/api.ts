@@ -194,9 +194,50 @@ export interface AppSettings {
   review_models: Record<string, string>;
 }
 
+export interface PrRun {
+  id: number;
+  run_id: string;
+  pr_number: number;
+  session_id: string | null;
+  repo: string | null;
+  branch: string | null;
+  flag_status: string | null;
+  status: string | null;
+  review_score: number | null;
+  notional_cost: number | null;
+  total_tokens: number | null;
+  runtime_minutes: number | null;
+  loop_count: number | null;
+  efficiency_score: number | null;
+}
+
+export interface OrchestratorRun {
+  run_id: string;
+  repo: string | null;
+  branch: string | null;
+  start_time: string | null;
+  end_time: string | null;
+  pr_count: number | null;
+  total_notional_cost: number | null;
+  status: string | null;
+  source: string | null;
+}
+
+export interface RunDetail {
+  run: OrchestratorRun;
+  pr_runs: PrRun[];
+  outcomes: {
+    counts: { success: number; redflag: number; blocked: number; unknown: number };
+    cost_per_successful_pr: number | null;
+    cost_per_failed_pr: number | null;
+  };
+}
+
 // ── API helpers ────────────────────────────────────────────────────────────
 
 export const getWindows = () => api.get<{ windows: Window5h[] }>('/windows').then(r => r.data.windows);
+export const getRuns = () => api.get<{ runs: OrchestratorRun[] }>('/runs').then(r => r.data.runs);
+export const getRunDetail = (run_id: string) => api.get<RunDetail>(`/runs/${run_id}`).then(r => r.data);
 export const getSessions = (params?: { include_lifecycle?: boolean }) =>
   api.get<{ sessions: CCSession[] }>('/sessions', { params }).then(r => r.data.sessions);
 export const getPrompts = (params?: { window_id?: string; session_id?: string }) =>

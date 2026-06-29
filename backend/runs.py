@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 _GAP_MINUTES = 30
 _FLAG_RE = re.compile(r"(green|red|yellow)flagpr(\d+)\.md", re.IGNORECASE)
 _PROMPT_RE = re.compile(r"pr(\d+)\.md", re.IGNORECASE)
+_STATUS_LINE_RE = re.compile(r"^STATUS:\s*(\w+)", re.IGNORECASE)
+_BLOCKING_MARKERS = frozenset({"BLOCKED", "HALT", "STOP"})
 
 
 # ---------------------------------------------------------------------------
@@ -78,13 +80,33 @@ def _repo_from_cwd(cwd: str | None) -> str | None:
 # Orchestrator path
 # ---------------------------------------------------------------------------
 
-def _read_flag_status(flags_dir: Path, pr_num: int) -> str:
-    """Return GREEN/RED/YELLOW/unknown from the flag file for prN."""
+def _parse_flag_file(flags_dir: Path, pr_num: int) -> tuple[str, str]:
+    """
+    Read flag file for prN; treat first line of file content as authoritative.
+    Returns (flag_status, pr_status).
+    Tolerates missing or malformed files — returns ('unknown', 'unknown').
+    """
     for candidate in flags_dir.glob(f"*flagpr{pr_num}.md"):
-        m = _FLAG_RE.search(candidate.name)
-        if m:
-            return m.group(1).upper()
-    return "unknown"
+        if not _FLAG_RE.search(candidate.name):
+            continue
+        try:
+            lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return "unknown", "unknown"
+        if not lines:
+            return "unknown", "unknown"
+        m = _STATUS_LINE_RE.match(lines[0].strip())
+        if not m:
+            return "unknown", "unknown"
+        word = m.group(1).upper()
+        if word == "GREEN":
+            return "GREEN", "success"
+        if word == "RED":
+            return "RED", "redflag"
+        if word in _BLOCKING_MARKERS:
+            return "unknown", "blocked"
+        return "unknown", "unknown"
+    return "unknown", "unknown"
 
 
 def _pr_prompt_exists(prompts_dir: Path, pr_num: int) -> bool:
@@ -175,7 +197,7 @@ def _build_orchestrator_run(
     repo_sessions.sort(key=lambda s: s["start_time"])
 
     for pr_num in pr_numbers:
-        flag_status = _read_flag_status(flags_dir, pr_num)
+        flag_status, pr_status = _parse_flag_file(flags_dir, pr_num)
 
         # Assign sessions to this PR by index (one session per PR ordered)
         idx = pr_numbers.index(pr_num)
@@ -190,7 +212,7 @@ def _build_orchestrator_run(
             "repo":           repo,
             "branch":         (pr_sessions[0].get("git_branch") if pr_sessions else None),
             "flag_status":    flag_status,
-            "status":         "done",
+            "status":         pr_status,
             "review_score":   None,
             "notional_cost":  rollup["notional_cost"],
             "total_tokens":   rollup["total_tokens"],
