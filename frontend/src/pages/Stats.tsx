@@ -4,8 +4,8 @@ import {
   LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts';
-import { getStats, getWindows } from '../api';
-import type { StatsData, Window5h } from '../api';
+import { getStats, getWindows, getCacheEconomics } from '../api';
+import type { StatsData, Window5h, CacheEconomics } from '../api';
 import { fmtTokens, fmtCost } from '../utils';
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444'];
@@ -13,6 +13,7 @@ const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444'];
 export default function Stats() {
   const [data, setData] = useState<StatsData | null>(null);
   const [windows, setWindows] = useState<Window5h[]>([]);
+  const [cacheEcon, setCacheEcon] = useState<CacheEconomics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -20,8 +21,12 @@ export default function Stats() {
 
   useEffect(() => {
     setLoading(true);
-    Promise.all([getStats(windowId ? { window_id: windowId } : undefined), getWindows()])
-      .then(([s, w]) => { setData(s); setWindows(w); })
+    Promise.all([
+      getStats(windowId ? { window_id: windowId } : undefined),
+      getWindows(),
+      getCacheEconomics().catch(() => null),
+    ])
+      .then(([s, w, ce]) => { setData(s); setWindows(w); setCacheEcon(ce); })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));
   }, [windowId]);
@@ -158,7 +163,79 @@ export default function Stats() {
           <Empty />
         )}
       </ChartCard>
+
+      {/* Cache economics */}
+      <CacheEconomicsCard cacheEcon={cacheEcon} />
     </div>
+  );
+}
+
+// ── Cache Economics Card (PR4 / FR-007) ───────────────────────────────────
+
+function CacheEconomicsCard({ cacheEcon }: { cacheEcon: CacheEconomics | null }) {
+  if (!cacheEcon) return null;
+
+  const ratio = cacheEcon.cache_hit_ratio;
+  const ratioColor = ratio >= 0.5 ? '#10b981' : ratio >= 0.3 ? '#f59e0b' : '#ef4444';
+
+  const barData = [
+    { name: 'Cache Read',    tokens: cacheEcon.cache_read_tokens },
+    { name: 'Cache Write 5m', tokens: cacheEcon.cache_write_5m_tokens },
+    { name: 'Cache Write 1h', tokens: cacheEcon.cache_write_1h_tokens },
+    { name: 'Base Input',    tokens: cacheEcon.total_input_tokens },
+  ].filter(d => d.tokens > 0);
+
+  return (
+    <ChartCard title="Cache Economics">
+      <div className="flex flex-wrap gap-6 mb-4">
+        <div className="text-center">
+          <div className="text-2xl font-bold" style={{ color: ratioColor }}>
+            {(ratio * 100).toFixed(1)}%
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>hit ratio</div>
+        </div>
+        <div className="text-center">
+          <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+            {cacheEcon.session_count}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>sessions</div>
+        </div>
+        <div className="text-center">
+          <div className="text-lg font-semibold" style={{ color: cacheEcon.fresh_session_count > 0 ? '#f59e0b' : 'var(--text)' }}>
+            {cacheEcon.fresh_session_count}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>fresh sessions</div>
+        </div>
+        <div className="text-center">
+          <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+            {fmtCost(cacheEcon.fresh_session_overhead_cost)}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>fresh overhead</div>
+        </div>
+        <div className="text-center">
+          <div className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
+            {fmtCost(cacheEcon.estimated_cache_write_cost)}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>write cost</div>
+        </div>
+      </div>
+      {barData.length > 0 ? (
+        <ResponsiveContainer width="100%" height={200}>
+          <BarChart data={barData} layout="vertical">
+            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+            <XAxis type="number" tickFormatter={(v: unknown) => fmtTokens(v as number)} tick={{ fontSize: 10 }} />
+            <YAxis type="category" dataKey="name" tick={{ fontSize: 10 }} width={100} />
+            <Tooltip formatter={(v: unknown) => fmtTokens(v as number)} />
+            <Bar dataKey="tokens" fill={COLORS[0]} name="Tokens" />
+          </BarChart>
+        </ResponsiveContainer>
+      ) : (
+        <Empty />
+      )}
+      {cacheEcon.note && (
+        <p className="mt-2 text-xs" style={{ color: 'var(--text-muted)' }}>{cacheEcon.note}</p>
+      )}
+    </ChartCard>
   );
 }
 

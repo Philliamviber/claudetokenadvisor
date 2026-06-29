@@ -622,6 +622,55 @@ def rule_session_risk(
     )
 
 
+def rule_cache_economics(
+    *,
+    cache_hit_ratio: float,
+    fresh_session_count: int,
+    fresh_session_overhead_cost: float,
+    session_id: Optional[str] = None,
+) -> Optional[Recommendation]:
+    """
+    Emit an advisory recommendation when cache hit ratio is low.
+
+    A ratio below 0.3 with fresh sessions incurring repeated cache-write cost
+    signals that sessions are not reusing cached context effectively.
+    Returns None when cache behavior is adequate (ratio ≥ 0.3).
+    """
+    if cache_hit_ratio >= 0.3:
+        return None
+
+    severity = "warning" if fresh_session_overhead_cost > 0.005 else "info"
+    return Recommendation(
+        session_id=session_id,
+        severity=severity,
+        type="low_cache_hit_ratio",
+        message=(
+            f"Cache hit ratio is {cache_hit_ratio:.1%} — "
+            f"{fresh_session_count} fresh session(s) incurred "
+            f"${fresh_session_overhead_cost:.4f} in repeated cache-write overhead."
+        ),
+        reason=(
+            "Low cache hit ratio means context is not being served from cache, "
+            "so each fresh session pays the full cache-write cost again. "
+            "Longer sessions and extended-cache (1h) can reduce this overhead."
+        ),
+        evidence=json.dumps({
+            "cache_hit_ratio": cache_hit_ratio,
+            "fresh_session_count": fresh_session_count,
+            "fresh_session_overhead_cost": fresh_session_overhead_cost,
+        }),
+        suggested_action=(
+            "Keep sessions alive longer to benefit from cached context, "
+            "or use 1-hour cache writes for large system prompts. "
+            "Consider whether your orchestration pattern restarts sessions unnecessarily."
+        ),
+        estimated_benefit=(
+            f"Reducing fresh-session overhead could save up to "
+            f"${fresh_session_overhead_cost:.4f} per orchestration run."
+        ),
+    )
+
+
 def compute_compact_clear_split_verdict(
     peak_context_tokens: int,
     repo_names: list[str],

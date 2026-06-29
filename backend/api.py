@@ -191,6 +191,23 @@ def get_prompt(prompt_uuid: str):
 
         prompt = _row_to_dict(prompt_row)
 
+        # initial_prompt_share: this prompt's cost vs. the parent session total
+        session_row = conn.execute(
+            "SELECT notional_cost FROM sessions WHERE session_id = ?",
+            (prompt["session_id"],),
+        ).fetchone()
+        session_cost = (session_row["notional_cost"] or 0.0) if session_row else 0.0
+        prompt_cost = prompt.get("notional_cost") or 0.0
+        pct_of_session = (
+            round(prompt_cost / session_cost * 100.0, 2) if session_cost > 0 else None
+        )
+        initial_prompt_share = {
+            "prompt_notional_cost": prompt_cost,
+            "session_notional_cost": session_cost,
+            "pct_of_session": pct_of_session,
+            "flag_optimize_loop": pct_of_session is not None and pct_of_session < 10.0,
+        }
+
         # Per-turn events (assistant turns in this session after this user turn)
         # We grab all assistant events for this session after the prompt timestamp
         # and before the next user event timestamp
@@ -229,6 +246,7 @@ def get_prompt(prompt_uuid: str):
             "prompt": prompt,
             "turns": _rows_to_list(turns),
             "cost_breakdown": cost_breakdown,
+            "initial_prompt_share": initial_prompt_share,
             "review": review,
         }
     finally:
@@ -1774,10 +1792,179 @@ def get_run(run_id: str):
             "cost_per_failed_pr":     round(cost_failed  / n_failed,  6) if n_failed  else None,
         }
 
+        pr_session_ids = [pr["session_id"] for pr in pr_list if pr.get("session_id")]
+        cache_econ = _compute_cache_economics(conn, session_ids=pr_session_ids)
+
         return {
             "run":     _row_to_dict(run_row),
             "pr_runs": pr_list,
             "outcomes": outcomes,
+            "cache_economics": cache_econ,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Cache economics (FR-007, PR4)
+# ---------------------------------------------------------------------------
+
+def _compute_cache_economics(conn, session_ids=None) -> dict:
+    """Aggregate cache token counts and compute hit ratio / overhead cost."""
+    from .pricing import _rates  # noqa: PLC0415
+
+    if session_ids is not None:
+        if not session_ids:
+            return {
+                "cache_read_tokens": 0,
+                "cache_write_5m_tokens": 0,
+                "cache_write_1h_tokens": 0,
+                "total_input_tokens": 0,
+                "cache_hit_ratio": 0.0,
+                "session_count": 0,
+                "fresh_session_count": 0,
+                "fresh_session_overhead_cost": 0.0,
+                "estimated_cache_write_cost": 0.0,
+            }
+        ph = ",".join("?" * len(session_ids))
+        where_join = ""
+        where_clause = f"p.session_id IN ({ph})"
+        params: list = list(session_ids)
+    else:
+        where_join = "JOIN sessions s ON s.session_id = p.session_id"
+        where_clause = "s.is_lifecycle = 0"
+        params = []
+
+    total_row = conn.execute(
+        f"""
+        SELECT
+            COALESCE(SUM(p.total_cache_read_tokens), 0)      AS cache_read,
+            COALESCE(SUM(p.total_cache_write_5m_tokens), 0)  AS cw5,
+            COALESCE(SUM(p.total_cache_write_1h_tokens), 0)  AS cw1,
+            COALESCE(SUM(p.total_input_tokens), 0)           AS input_tok,
+            COUNT(DISTINCT p.session_id)                      AS sess_count
+        FROM prompts p {where_join}
+        WHERE {where_clause}
+        """,
+        params,
+    ).fetchone()
+
+    cache_read   = total_row["cache_read"]
+    cw5          = total_row["cw5"]
+    cw1          = total_row["cw1"]
+    total_input  = total_row["input_tok"]
+    session_count = total_row["sess_count"]
+
+    denom = total_input + cache_read
+    cache_hit_ratio = round(cache_read / denom, 4) if denom > 0 else 0.0
+
+    rates = _rates()
+
+    model_rows = conn.execute(
+        f"""
+        SELECT p.model,
+               COALESCE(SUM(p.total_cache_write_5m_tokens), 0) AS cw5,
+               COALESCE(SUM(p.total_cache_write_1h_tokens), 0) AS cw1
+        FROM prompts p {where_join}
+        WHERE {where_clause}
+        GROUP BY p.model
+        """,
+        params,
+    ).fetchall()
+
+    estimated_cache_write_cost = 0.0
+    for r in model_rows:
+        m = r["model"]
+        if m and m in rates:
+            mr = rates[m]
+            estimated_cache_write_cost += (
+                r["cw5"] * mr.get("cache_write_5m", 0)
+                + r["cw1"] * mr.get("cache_write_1h", 0)
+            ) / 1_000_000
+
+    # Fresh sessions: sessions with zero cache reads (no cache benefit)
+    fresh_sess_rows = conn.execute(
+        f"""
+        SELECT p.session_id
+        FROM prompts p {where_join}
+        WHERE {where_clause}
+        GROUP BY p.session_id
+        HAVING SUM(p.total_cache_read_tokens) = 0
+        """,
+        params,
+    ).fetchall()
+
+    fresh_ids = [r["session_id"] for r in fresh_sess_rows]
+    fresh_session_count = len(fresh_ids)
+    fresh_session_overhead_cost = 0.0
+
+    if fresh_ids:
+        fresh_ph = ",".join("?" * len(fresh_ids))
+        fresh_rows = conn.execute(
+            f"""
+            SELECT p.model,
+                   COALESCE(SUM(p.total_cache_write_5m_tokens), 0) AS cw5,
+                   COALESCE(SUM(p.total_cache_write_1h_tokens), 0) AS cw1
+            FROM prompts p
+            WHERE p.session_id IN ({fresh_ph})
+            GROUP BY p.model
+            """,
+            fresh_ids,
+        ).fetchall()
+        for r in fresh_rows:
+            m = r["model"]
+            if m and m in rates:
+                mr = rates[m]
+                fresh_session_overhead_cost += (
+                    r["cw5"] * mr.get("cache_write_5m", 0)
+                    + r["cw1"] * mr.get("cache_write_1h", 0)
+                ) / 1_000_000
+
+    return {
+        "cache_read_tokens":           cache_read,
+        "cache_write_5m_tokens":       cw5,
+        "cache_write_1h_tokens":       cw1,
+        "total_input_tokens":          total_input,
+        "cache_hit_ratio":             cache_hit_ratio,
+        "session_count":               session_count,
+        "fresh_session_count":         fresh_session_count,
+        "fresh_session_overhead_cost": round(fresh_session_overhead_cost, 6),
+        "estimated_cache_write_cost":  round(estimated_cache_write_cost, 6),
+    }
+
+
+@app.get("/cache-economics")
+def get_cache_economics(emit_recommendations: bool = Query(True)):
+    """
+    FR-007 — Global cache economics aggregates (non-lifecycle sessions).
+
+    Returns cache_read_tokens, cache_write_5m/1h_tokens, cache_hit_ratio
+    (cache_read / (input + cache_read)), fresh_session_count, and
+    fresh_session_overhead_cost (notional cost of cache writes in sessions
+    that had no cache hits). Reuses pricing.compute_turn_cost rates.
+    """
+    from .advisor import rule_cache_economics, save_recommendation  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        econ = _compute_cache_economics(conn)
+
+        if emit_recommendations:
+            rec = rule_cache_economics(
+                cache_hit_ratio=econ["cache_hit_ratio"],
+                fresh_session_count=econ["fresh_session_count"],
+                fresh_session_overhead_cost=econ["fresh_session_overhead_cost"],
+            )
+            if rec:
+                save_recommendation(conn, rec)
+                conn.commit()
+
+        return {
+            **econ,
+            "note": (
+                "cache_hit_ratio = cache_read / (input + cache_read). "
+                "Notional only — advisory."
+            ),
         }
     finally:
         conn.close()

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { getPrompt, reviewPrompt, getPromptFanout } from '../api';
-import type { PromptDetail, Review, PromptFanout, FanoutTreeNode } from '../api';
+import type { PromptDetail, Review, PromptFanout, FanoutTreeNode, InitialPromptShare } from '../api';
 import { fmtTokens, fmtCost, fmtDate, scoreBadgeClass } from '../utils';
 
 export default function PromptDetailPage() {
@@ -48,7 +48,7 @@ export default function PromptDetailPage() {
   if (error) return <div className="p-8 text-center" style={{ color: '#ef4444' }}>{error}</div>;
   if (!detail) return null;
 
-  const { prompt, turns, cost_breakdown, review } = detail;
+  const { prompt, turns, cost_breakdown, initial_prompt_share, review } = detail;
   const hasFanout = fanout?.has_subagents;
   const text = prompt.user_text ?? '';
   const previewLen = 800;
@@ -153,6 +153,11 @@ export default function PromptDetailPage() {
               </tbody>
             </table>
           </Card>
+
+          {/* Initial prompt share */}
+          {initial_prompt_share && (
+            <InitialPromptSharePanel share={initial_prompt_share} />
+          )}
 
           {/* Cost breakdown */}
           <Card title="Cost Formula Breakdown">
@@ -427,6 +432,48 @@ function FanoutTreeView({ node, depth }: { node: FanoutTreeNode; depth: number }
         <FanoutTreeView key={child.id} node={child} depth={depth + 1} />
       ))}
     </div>
+  );
+}
+
+// ── Initial Prompt Share Panel (PR4 / FR-003) ─────────────────────────────
+
+function InitialPromptSharePanel({ share }: { share: InitialPromptShare }) {
+  const pct = share.pct_of_session;
+  const pctColor =
+    pct == null ? 'var(--text-muted)'
+    : pct < 10   ? '#ef4444'
+    : pct < 30   ? '#f59e0b'
+    : '#10b981';
+
+  return (
+    <Card title="Prompt vs Session Cost">
+      <div className="flex flex-wrap gap-6 mb-3">
+        <div className="text-center">
+          <div className="text-lg font-bold" style={{ color: 'var(--text)' }}>
+            {fmtCost(share.prompt_notional_cost)}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>this prompt</div>
+        </div>
+        <div className="text-center">
+          <div className="text-lg font-bold" style={{ color: 'var(--text)' }}>
+            {fmtCost(share.session_notional_cost)}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>session total</div>
+        </div>
+        <div className="text-center">
+          <div className="text-2xl font-bold" style={{ color: pctColor }}>
+            {pct != null ? `${pct.toFixed(1)}%` : '—'}
+          </div>
+          <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>of session</div>
+        </div>
+      </div>
+      {share.flag_optimize_loop && (
+        <div className="text-xs px-2 py-1.5 rounded" style={{ background: '#fee2e2', color: '#991b1b' }}>
+          ⚠ Loop overhead flag: this prompt is under 10% of session cost — subsequent turns
+          are dominating. Consider /compact or reducing loop iterations.
+        </div>
+      )}
+    </Card>
   );
 }
 

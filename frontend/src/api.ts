@@ -108,11 +108,32 @@ export interface Review {
   created_at?: string;
 }
 
+export interface InitialPromptShare {
+  prompt_notional_cost: number;
+  session_notional_cost: number;
+  pct_of_session: number | null;
+  flag_optimize_loop: boolean;
+}
+
 export interface PromptDetail {
   prompt: Prompt;
   turns: Turn[];
   cost_breakdown: CostBreakdown;
+  initial_prompt_share: InitialPromptShare;
   review: Review | null;
+}
+
+export interface CacheEconomics {
+  cache_read_tokens: number;
+  cache_write_5m_tokens: number;
+  cache_write_1h_tokens: number;
+  total_input_tokens: number;
+  cache_hit_ratio: number;
+  session_count: number;
+  fresh_session_count: number;
+  fresh_session_overhead_cost: number;
+  estimated_cache_write_cost: number;
+  note?: string;
 }
 
 export interface Turn {
@@ -231,6 +252,7 @@ export interface RunDetail {
     cost_per_successful_pr: number | null;
     cost_per_failed_pr: number | null;
   };
+  cache_economics?: CacheEconomics;
 }
 
 // ── API helpers ────────────────────────────────────────────────────────────
@@ -391,6 +413,9 @@ export interface AgentRankingResponse {
 
 export const getAgentsRanking = (days = 7) =>
   api.get<AgentRankingResponse>('/agents/ranking', { params: { days } }).then(r => r.data);
+
+export const getCacheEconomics = () =>
+  api.get<CacheEconomics>('/cache-economics', { params: { emit_recommendations: false } }).then(r => r.data);
 
 // ── CSV export ─────────────────────────────────────────────────────────────
 
