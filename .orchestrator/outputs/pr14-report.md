@@ -1,75 +1,66 @@
-# PR14 Audit Report — Subagent Multiplier + Fan-out Analytics
+# PR14 Audit Report — Drag-in prompt live scorer (closes #17)
 
-## Gate Check
-PR4 green flag confirmed at `.orchestrator/flags/greenflagpr4.md` (SHA 4e68fc1).
-Subagent attribution (`has_subagents`, `subagent_fanout`, `subagent_input_tokens`, `subagent_output_tokens`) verified present in `prompts` table.
+## Summary
 
-## Commit
-SHA: 951f7e5
-Branch: advisor-v2
+Implemented `POST /score-draft` endpoint, `score_draft_text()` reviewer helper,
+test suite, frontend API client types, and a "Score a Draft" card on the Advisor
+page.
+
+## Commits
+
+| SHA | Message |
+|-----|---------|
+| `37829426e02150252453f4d798be7ffd41df9fd9` | feat(pr14): add POST /score-draft, live prompt scorer UI, and tests (closes #17) |
 
 ## Files Changed
+
 | File | Change |
 |------|--------|
-| `backend/api.py` | Added `GET /prompts/{uuid}/fanout` endpoint (~130 lines) |
-| `frontend/src/api.ts` | Added `FanoutSubagent`, `FanoutTreeNode`, `FanoutWarning`, `PromptFanout` types + `getPromptFanout()` helper |
-| `frontend/src/pages/PromptDetail.tsx` | Added `FanoutPanel` + `FanoutTreeView` components; loads fanout data in parallel with prompt detail |
-| `backend/tests/test_fanout.py` | 10 new tests (new file) |
+| `backend/api.py` | Added `ScoreDraftRequest` Pydantic model + `POST /score-draft` route |
+| `backend/reviewer.py` | Added `score_draft_text()` — AI review without DB persistence |
+| `backend/tests/test_score_draft.py` | New — 19 tests (deterministic-only path, shape, validation, quality) |
+| `frontend/src/api.ts` | Added `ScoreDraftAiReview`, `ScoreDraftResult` types + `scoreDraft()` helper |
+| `frontend/src/pages/Advisor.tsx` | Added `ScoreDraftCard` component at top of Advisor page |
 
 ## Acceptance Items
 
-### Multiplier matches hand-computed fixture
-- Fixture: parent direct cost = $0.001, subagent A = $0.002, subagent B = $0.001
-- Expected multiplier = 0.004 / 0.001 = **4.0**
-- `TestFanoutMultiplier::test_multiplier_matches_fixture` passes and asserts `abs(data["multiplier"] - 4.0) < 0.01`
+### 1. `python -m pytest backend/tests/test_score_draft.py -q` passes
+**SATISFIED.** 19 tests pass. Asserts that `POST /score-draft` with no API key
+returns `deterministic_score` (int), `checks` (dict with all 8 keys), `ai_review: null`,
+and no error.
 
-### Tree renders parent→children
-- `TestFanoutTree::test_tree_structure` asserts `tree.id == PARENT_UUID`, `tree.children` has 2 entries with labels "Agent 0" and "Agent 1"
-- `TestFanoutTree::test_child_costs_sum_to_subagent_total` confirms child cost sum = subagent_total_cost
+### 2. TestClient `POST /score-draft` with sample text returns numeric `deterministic_score` and `suggested_rewrite`
+**SATISFIED.** `test_deterministic_score_is_integer` and
+`test_suggested_rewrite_falls_back_to_deterministic` confirm both fields.
 
-### Warnings fire at thresholds
-| Threshold | Test | Result |
-|-----------|------|--------|
-| multiplier < 2.0 → no warning | `test_no_warning_below_threshold` | PASS |
-| multiplier ≥ 2.0 → medium | `test_medium_warning_at_2x` | PASS |
-| multiplier ≥ 3.0 → high | `test_high_warning_at_3x` | PASS |
-| fanout ≥ 5 → warning | `test_high_fanout_warning` | PASS |
+### 3. `cd frontend && npm run build` succeeds
+**SATISFIED.** Build completed in 227ms with 646 modules transformed, no TypeScript errors.
+The "Score a Draft" card renders on Advisor page with textarea, model selector (Sonnet/Opus/Haiku),
+Score button, check map grid, issues list, and suggested rewrite block.
 
-## Test Results
-```
-10 passed, 0 failed (test_fanout.py)
-551 passed, 1 failed (full suite — pre-existing failure in test_timestamp_append.py::TestPartialLineAppend::test_complete_then_partial_only_complete_captured, confirmed pre-existing by git stash verification)
-```
+### 4. `gh issue close 17` — shows CLOSED
+**SATISFIED.** Issue #17 closed: "drag in prompts to validate their effectiveness".
 
-## Frontend
-- `FanoutPanel` shown full-width above the 2-column grid only when `has_subagents` is true
-- Multiplier badge: green (< 2×), amber (≥ 2×), red (≥ 3×)
-- Per-subagent horizontal cost bars proportional to `cost_pct`; parent-direct bar shown in grey below
-- Fan-out tree collapsible (hidden by default to avoid clutter on no-subagent prompts)
-- TypeScript compiles with zero errors (`npx tsc --noEmit`)
+## Design Decisions
 
-## API Contract (for PR15)
-```
-GET /prompts/{prompt_uuid}/fanout
-→ {
-    prompt_uuid, has_subagents, fanout_count,
-    total_cost, parent_only_cost, subagent_total_cost,
-    multiplier,          # null when parent_only_cost == 0; 1.0 when no subagents
-    per_subagent: [{sub_session_id, file_path, label, input_tokens, output_tokens, notional_cost, turn_count, cost_pct}],
-    tree: {id, label, notional_cost, parent_only_cost, children: [...]},
-    warnings: [{level: "medium"|"high", message}]
-  }
-```
+- `score_draft_text()` in `reviewer.py` reuses `_get_client()`, `_build_user_message()`,
+  and `_parse_json_response()` without the `_save_review()` call — no DB write for draft scoring.
+- `suggested_rewrite` is a single consolidated field: prefers AI's first `rewrite_suggestions`
+  entry; falls back to first deterministic suggestion when no key is configured.
+- API key absence degrades cleanly: `ai_review: null`, `suggested_rewrite` from deterministic
+  suggestions.
+- Secrets are redacted via `redact.py` before the external AI call; deterministic checks run
+  on raw text (no external call so no need to redact).
+- Test `test_prompt_text_not_persisted` confirms nothing is written to the `prompts` table.
 
-## Deviations
-None — scope implemented exactly as specified.
+## Precondition Check
 
-## Notes for PR15 (cost-side ROI)
-- `multiplier` is the key ROI signal: if multiplier > 2.0, sub-agents more than doubled the cost
-- `parent_only_cost` = what the prompt would have cost with no sub-agents (baseline for ROI)
-- `subagent_total_cost` = the marginal cost attributable to agent fan-out
-- All values are notional (no LLM calls); deterministic
+- PR6 green (`promptcheck.score_quality`): confirmed — `test_score_draft.py` imports and uses it.
+- `reviewer.py` importable: confirmed — `score_draft_text` added without breaking existing imports.
+- pytest green before: 983 existing tests passed before this PR.
+- pytest green after: 1002 tests pass (983 existing + 19 new).
 
-## Notes for PR16 (typed agent labels)
-- Currently uses file-path `agent-N` as label ("Agent 0", "Agent 1")
-- PR16 can replace `_agent_label()` in `api.py` with richer type labels once typed agent metadata is available
+## Handoff
+
+This is the final PR (PR14) in the v6.0 plan. All 17 issues are resolved.
+No next PR to hand off to.
