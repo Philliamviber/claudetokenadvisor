@@ -1719,6 +1719,47 @@ def get_model_recommendations(days: int = Query(7, ge=1, le=365)):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Run grouping (FR-002, PR2)
+# ---------------------------------------------------------------------------
+
+@app.get("/runs")
+def list_runs():
+    """FR-002 — List orchestration runs, newest first, with rollup totals."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM runs ORDER BY start_time DESC"
+        ).fetchall()
+        return {"runs": _rows_to_list(rows)}
+    finally:
+        conn.close()
+
+
+@app.get("/runs/{run_id}")
+def get_run(run_id: str):
+    """FR-002 — Parent run + child pr_runs with cost, tokens, runtime, review_score."""
+    conn = get_conn()
+    try:
+        run_row = conn.execute(
+            "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        pr_rows = conn.execute(
+            "SELECT * FROM pr_runs WHERE run_id = ? ORDER BY pr_number ASC",
+            (run_id,),
+        ).fetchall()
+
+        return {
+            "run":     _row_to_dict(run_row),
+            "pr_runs": _rows_to_list(pr_rows),
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 
