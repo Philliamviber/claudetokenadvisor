@@ -7,6 +7,7 @@ import PromptDetail from './pages/PromptDetail';
 import Stats from './pages/Stats';
 import SettingsPage from './pages/SettingsPage';
 import Advisor from './pages/Advisor';
+import Timeline from './pages/Timeline';
 
 export default function App() {
   return (
@@ -20,6 +21,7 @@ export default function App() {
           <Route path="/prompts/:id" element={<PromptDetail />} />
           <Route path="/stats" element={<Stats />} />
           <Route path="/advisor" element={<Advisor />} />
+          <Route path="/timeline" element={<Timeline />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </main>

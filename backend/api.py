@@ -2020,6 +2020,25 @@ def get_run(run_id: str):
             pr["is_expensive"]    = scored.get("is_expensive", False)
             pr["is_inefficient"]  = scored.get("is_inefficient", False)
 
+        # FR-012: enrich pr_runs with session start/end for timeline visualization
+        if pr_session_ids:
+            ph = ",".join("?" * len(pr_session_ids))
+            sess_rows = conn.execute(
+                f"SELECT session_id, start_time, end_time FROM sessions WHERE session_id IN ({ph})",
+                pr_session_ids,
+            ).fetchall()
+            sess_timing: dict[str, dict] = {
+                r["session_id"]: {"start_time": r["start_time"], "end_time": r["end_time"]}
+                for r in sess_rows
+            }
+        else:
+            sess_timing = {}
+        for pr in pr_list:
+            sid = pr.get("session_id")
+            timing = sess_timing.get(sid, {}) if sid else {}
+            pr["session_start_time"] = timing.get("start_time")
+            pr["session_end_time"] = timing.get("end_time")
+
         return {
             "run":     _row_to_dict(run_row),
             "pr_runs": pr_list,

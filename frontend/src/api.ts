@@ -230,6 +230,10 @@ export interface PrRun {
   runtime_minutes: number | null;
   loop_count: number | null;
   efficiency_score: number | null;
+  is_expensive?: boolean;
+  is_inefficient?: boolean;
+  session_start_time?: string | null;
+  session_end_time?: string | null;
 }
 
 export interface OrchestratorRun {
