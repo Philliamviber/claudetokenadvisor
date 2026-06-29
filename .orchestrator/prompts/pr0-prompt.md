@@ -1,28 +1,31 @@
-﻿# PR0 â€” Test harness + CI safety net
+﻿# PR0 â€” Shared contracts and run-grouping data model
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by (none - initial repo)) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Create `backend/tests/` (pytest) with synthetic JSONL fixtures; author `test_parser.py`,
-- Add `.github/workflows/ci.yml` running `pytest` (backend) + `tsc -b`/`eslint` (frontend) on PRs,
-- See plans/consolidated-advisor-plan.md §Phase 0 for rationale.
+- Create repo-root `CLAUDE.md` documenting the contracts in section 2 of this plan: advisory-only and notional-cost principles, the run/pr_runs data model, the `.orchestrator/flags` STATUS convention, the test/build commands, the issue-closing protocol, and the additive-migration rule.
+- Add two additive tables in `backend/db.py` DDL plus `_run_migrations`: `runs(run_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, start_time TEXT, end_time TEXT, pr_count INTEGER, total_notional_cost REAL, status TEXT, source TEXT)` and `pr_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, pr_number INTEGER, session_id TEXT, repo TEXT, branch TEXT, flag_status TEXT, status TEXT, review_score INTEGER, notional_cost REAL, total_tokens INTEGER, runtime_minutes REAL, loop_count INTEGER, efficiency_score REAL)`.
+- Add indexes `idx_pr_runs_run ON pr_runs(run_id)` and `idx_pr_runs_session ON pr_runs(session_id)`; make every table/index creation `IF NOT EXISTS` so a second init is a no-op.
+- Add idempotent upsert helpers `upsert_run(conn, run)` and `upsert_pr_run(conn, pr_run)` keyed on `run_id` / `(run_id, pr_number)`, following the existing `ON CONFLICT DO UPDATE` style.
+- Do not change any existing route or existing table column; existing tests must pass unchanged.
 
 ## Gate / precondition for this PR
-Clean working tree on a feature branch (e.g. `advisor-v2`); existing app runs.
+Clean working tree on a fresh build branch; `python -m pytest backend/tests -q` is green before edits.
 
 ## Acceptance â€” you must be able to demonstrate
-- `python -m pytest backend/tests -q` passes against synthetic fixtures.
-- Each model's per-turn cost is asserted against a hand-computed value.
-- CI runs pytest + frontend typecheck/lint on PRs; no real transcript or secret literal under `tests/`.
+- `python -c "import backend.db as d; d.init_db(); d.init_db(); print('idempotent ok')"` runs without error.
+- `python -c "import backend.db as d,sqlite3; d.init_db(); c=d.get_conn(); t={r[0] for r in c.execute(\"select name from sqlite_master where type='table'\")}; assert {'runs','pr_runs'} <= t, t; print('tables ok')"` prints `tables ok`.
+- `python -m pytest backend/tests -q` passes with no regressions.
+- Repo-root `CLAUDE.md` exists and mentions advisory-only, the `pr_runs` model, and the `STATUS: GREEN` flag convention.
 
 ## Handoff note from the plan
-Green suite is the regression gate for every later PR; fixtures live under `backend/tests/`.
+Later PRs read conventions from `CLAUDE.md` and persist rollups into `runs`/`pr_runs` via the new upsert helpers.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

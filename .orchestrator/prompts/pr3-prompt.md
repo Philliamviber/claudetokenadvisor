@@ -1,25 +1,30 @@
-﻿# PR3 â€” Incremental rebuild + ingest lock
+﻿# PR3 â€” FR-009 outcome tracking for PR sessions (closes #10)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR2) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Make rebuild incremental (only sessions/windows touched by new events) or move it off the request
+- Extend `backend/runs.py` with a flag-file parser that reads `<repo>/.orchestrator/flags/greenflagpr<N>.md` and `redflagpr<N>.md`, treating a first line of `STATUS: GREEN` / `STATUS: RED` as authoritative; tolerate missing/malformed files (skip, do not abort).
+- Map each PR to `pr_runs.flag_status` (green/red/unknown) and `pr_runs.status` (success when green, redflag when red, blocked when a known-blocking marker is found, else unknown).
+- Compute and expose run-level delivery metrics: cost per successful PR and cost per failed PR, plus counts by status.
+- Add fields to `GET /runs/{run_id}` (per-PR `flag_status`, `status`, and the cost-per-outcome rollups) and surface status badges in the run detail view of `frontend/src/pages/` (extend the run UI shipped/extended around PR11; if PR11 not yet present, expose via the Advisor or Sessions page).
+- Add `backend/tests/test_outcomes.py`: green/red/missing flag fixtures map to the correct status and cost-per-outcome math.
 
 ## Gate / precondition for this PR
-PR2 green.
+PR2 green; `pr_runs` populated by `runs.py`; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- A full-vs-incremental reconciliation test passes.
-- Concurrent ingest returns 409, not corruption or `database is locked`.
+- `python -m pytest backend/tests/test_outcomes.py -q` passes including a missing-flag-file case.
+- TestClient `GET /runs/{run_id}` returns per-PR `status` in {success, redflag, blocked, unknown} and non-null cost-per-successful-PR when at least one green PR exists.
+- `gh issue close 10`; `gh issue view 10 --json state` shows `CLOSED`.
 
 ## Handoff note from the plan
-Refresh stays fast as history grows; safe under concurrent sessions.
+Per-PR outcomes available; PR12 builds redflag-first summaries, PR8 uses `status` as an efficiency input.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

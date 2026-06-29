@@ -1,6 +1,5 @@
 STATUS: GREEN
-Branch: advisor-v2
-SHA: 8ee8fb3
-PR8 delivered C3 (compute_context_series + /sessions/{id}/context-series) and C4 (compact/clear/split verdict rules + /sessions/{id}/evaluate) — 80 new unit tests all green.
-Pre-existing test-isolation failure (test_incremental.py pollutes test_complete_then_partial_only_complete_captured) is out of PR8 scope; PR9 may fix it optionally.
-PR9 scope: recommendation feed API — dedupe by (session_id, type), acknowledge/expire lifecycle (C12, CTA-014); import save_recommendation/get_recommendations from backend.advisor (PR7) and consume verdict types from PR8.
+Branch: advisor-v2 @ f268c3cc61abf91dca861c3f49b55f1fa3e3eb0f
+Tests: 905 passed (24 new in test_efficiency.py), 0 failures.
+Issue #9 closed.
+PR9 can proceed: efficiency_score populated, GET /runs/{run_id}/efficiency live, rule_pr_efficiency in advisor.py ready.

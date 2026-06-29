@@ -1,26 +1,31 @@
-﻿# PR6 â€” Secret redaction + data minimization
+﻿# PR6 â€” FR-010 prompt quality regression checks (closes #11)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR5) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- One `_redact_secrets()` used by both DB storage and the review-send path; patterns `sk-ant-`, `ghp_`,
-- Stop storing `raw_json` wholesale (grep `SELECT *` consumers first); add a purge route to wipe stored
+- Extend `backend/promptcheck.py` with `score_quality(text)` running deterministic checks: has_single_pr_scope, has_acceptance_criteria, has_gate_or_precondition, has_stop_condition, has_loop_budget, has_encoding_artifacts (from PR5), has_truncation_risk (from PR5), has_repeated_boilerplate; return a per-check pass/fail map, a 0-10 deterministic score, and rewrite suggestions - no LLM call.
+- Persist the check map + score into the `prompts.quality` JSON column; expose `GET /prompts/{id}/quality` and a `GET /quality/trends` route returning average deterministic score over time (weekly buckets).
+- Keep AI review (`reviewer.py`) strictly optional and unchanged: deterministic warnings must render with no API key.
+- In `frontend/src/pages/PromptDetail.tsx` show the check list + deterministic score; add a quality-trend line to `frontend/src/pages/Stats.tsx`.
+- Add `backend/tests/test_quality.py` covering each check and the trend aggregation.
 
 ## Gate / precondition for this PR
-PR0 green; (independent of PR3/PR4, can run in parallel on disjoint files).
+PR5 green (`promptcheck.py` + `quality` column exist); pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Each secret pattern masked with a test; non-secret text unchanged; reviewer path uses redacted form.
-- A grep test asserts no `sk-ant-` literal in any DB table (also guards SEC-3, the API key).
+- `python -m pytest backend/tests/test_quality.py -q` passes, asserting a prompt missing acceptance criteria fails `has_acceptance_criteria` and scores lower than a complete one.
+- TestClient `/prompts/{id}/quality` returns the check map with no API key configured; `/quality/trends` returns time-bucketed averages.
+- `cd frontend && npm run build` succeeds.
+- `gh issue close 11`; shows `CLOSED`.
 
 ## Handoff note from the plan
-Release-blocking security baseline; PR16 reuses `_redact_secrets()` on commands/errors.
+Deterministic prompt quality score feeds PR8 efficiency inputs and PR10 boilerplate detection.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

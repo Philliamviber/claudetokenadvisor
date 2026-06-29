@@ -1,5 +1,4 @@
 STATUS: GREEN
-Branch: advisor-v2
-SHA: 958d44c
-PR2 complete — BUG-3/4/5 fixed: timestamps normalised to YYYY-MM-DDTHH:MM:SS.ffffff+00:00 at parse time; partial-line offset guard prevents event loss on append; upsert_event updates all columns; POST /ingest/force-reparse added.
-PR3 (incremental rebuild + ingest lock) may proceed; see pr2-report.md §"What PR3 must know".
+Branch: advisor-v2 @ 7b72dad53b2e7fa4cc3eaada7a40d8405f146e3e
+702 tests pass (19 new, 0 regressions); gh issue #3 CLOSED.
+PR3 handoff: runs/pr_runs populated; flag_status set from flag filenames (orchestrator path) or 'unknown' (inferred); review_score/loop_count/efficiency_score are None awaiting PR3/PR8.

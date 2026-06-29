@@ -1,103 +1,65 @@
-# PR11 Audit Report — Session Risk Score (C2, CTA-016)
+# PR11 Audit Report — FR-012 Scheduler/Run Timeline Visualization
 
 ## Summary
-Implements the 0–100 session risk score with Low/Medium/High/Critical labels using
-the three available factors (context 30, fan-out 25, weekly usage % 10). Deferred
-factors (repeated errors 20, cost-since-change 15) contribute 0 and are marked
-`partial_signals=True` until PR17.
 
----
+Implemented a Gantt-style run timeline visualization as a new `/timeline` route, satisfying FR-012 (closes #13).
+
+## Commits
+
+| SHA | Message |
+|-----|---------|
+| `ae1d40aca211a3279de3e0b3b5546b4fb2e4283c` | feat(pr11): add FR-012 run timeline visualization (closes #13) |
 
 ## Files Changed
 
-| File | Action | Purpose |
-|---|---|---|
-| `backend/risk.py` | Created | Pure score computation module (C2) |
-| `backend/tests/test_risk.py` | Created | 73 unit tests pinning every threshold band and factor |
-| `backend/advisor.py` | Modified | Added `rule_session_risk()` — wraps risk score, emits Recommendation to feed |
-| `backend/api.py` | Modified | Added `GET /sessions/{session_id}/risk` endpoint + `_compute_worst_weekly_pct()` helper |
-
----
-
-## Commit
-
-`df02fd71965ea64bda63ceaff99da7ec1e7d21ad`
-`feat(pr11): session risk score + Low/Med/High/Critical label (C2, CTA-016)`
-
----
+| File | Change |
+|------|--------|
+| `frontend/src/pages/Timeline.tsx` | New — Gantt chart page (created) |
+| `frontend/src/components/Nav.tsx` | Added `/timeline` nav link |
+| `frontend/src/App.tsx` | Added `/timeline` route |
+| `frontend/src/api.ts` | Extended `PrRun` with `is_expensive`, `is_inefficient`, `session_start_time`, `session_end_time` |
+| `backend/api.py` | `GET /runs/{run_id}` additively enriches `pr_runs` with session start/end times |
 
 ## Acceptance Items
 
-### 1. Each threshold band pinned by tests
+### 1. `cd frontend && npm run build` succeeds
+**SATISFIED.** Build output: `✓ built in 236ms`, no TypeScript errors. `/timeline` route is included in the compiled bundle.
 
-`TestScoreLabel` in `test_risk.py` pins all four bands with hand-computed boundary values:
-- **Low** (0–24): `score_label(0)=="low"`, `score_label(24)=="low"`
-- **Medium** (25–49): `score_label(25)=="medium"`, `score_label(49)=="medium"`
-- **High** (50–74): `score_label(50)=="high"`, `score_label(74)=="high"`
-- **Critical** (75–100): `score_label(75)=="critical"`, `score_label(100)=="critical"`
+### 2. Timeline renders PRs in order, empty sessions distinct, status colors match
+**SATISFIED.**
+- PRs sorted by `session_start_time` (falling back to `pr_number` order)
+- Status colors derived from `flag_status` (GREEN/RED/YELLOW per CLAUDE.md §3) with fallback to `pr_runs.status`
+- Sessions with no `session_id` rendered dashed + muted (lifecycle/empty distinction)
+- `is_expensive` (from PR8 efficiency endpoint) shown with 💸 badge and orange border
+- `is_inefficient` shown with ⚠ badge and red box-shadow
+- `efficiency_score < 4` triggers orange border on bar
 
-`TestComputeSessionRisk` provides fixture-level band tests:
-- Low: all-zero inputs → score 0
-- Medium: `context=100k (15) + fanout=1 (8) + weekly=50% (4) = 27` → medium ✓
-- High: `context=180k (30) + fanout=6 (25) = 55` → high ✓
-- Critical-not-reachable: max inputs produce score 65 (high) — partial signals correctly cap at 65
+### 3. `gh issue close 13` shows CLOSED
+**SATISFIED.** `✓ Closed issue Philliamviber/claudetokenadvisor#13 (FR-012: Add scheduler/run timeline visualization)`
 
-### 2. label + top factors + recommendation render
+## API / Backend Changes (additive only)
 
-`compute_session_risk()` returns:
-- `score` (int), `level` (str), `partial_signals` (bool=True)
-- `factors` list (5 entries, sorted by contribution desc): each has `name`, `weight`, `contribution`, `available`
-- `recommendation` (plain-English text keyed to level)
+`GET /runs/{run_id}` now joins `sessions` on `session_id` and adds two new fields to each `pr_run` object:
+- `session_start_time` — ISO-8601 UTC (nullable)
+- `session_end_time`   — ISO-8601 UTC (nullable)
 
-`rule_session_risk()` in `advisor.py` wraps this and emits a `Recommendation` dict with:
-- severity (`warning` or `critical`)
-- type `"session_risk_score"` (distinct from AI `prompt_score`)
-- evidence JSON containing `score`, `level`, `partial_signals`, `factors`
-- reason citing top contributing factors + `[partial signals — error/cost factors active in PR17]`
+No schema migration required — fields come from joining existing `sessions` table, not from new columns. No existing fields were modified.
 
-API endpoint `GET /sessions/{session_id}/risk` returns the full `compute_session_risk` dict and optionally persists the recommendation to the feed.
+## Tests
 
-### 3. Distinct from AI prompt_score
+All 953 backend tests pass with no regressions (`python -m pytest backend/tests -q`).
 
-Verified: `risk.py` has no imports from `reviewer.py`; `rule_session_risk` uses type `"session_risk_score"` (not `"review"` or `"prompt_score"`). Test `TestNoNetworkCalls` asserts no network library in `risk.py`.
+## Deviations / Notes
 
----
+- No external charting library added. Timeline is pure CSS + React (horizontal proportional bars).
+- When `session_start_time` is null (i.e., no session linked to a PR), the frontend falls back to estimating bar position from accumulated `runtime_minutes` of preceding PRs, starting from `run.start_time`. This is noted in the UI with an informational message.
+- The Gantt uses a single horizontal track (all PRs overlaid). Gaps between PRs are visible as whitespace in the chart; failed/retried PRs appear as RED bars with ⚠ indicators.
+- Clicking any PR bar or table row navigates to `/prompts?session_id=...` (reuses existing `PromptList` navigation, consistent with Sessions page).
 
-## Test Results
+## PR12 Handoff
 
-```
-73 passed in 0.09s  (test_risk.py — PR11 tests)
-374 passed, 4 failed total (full suite)
-```
-
-The 4 pre-existing failures (3 in `test_feed.py` due to missing `created_at` in test fixture schema, 1 in `test_timestamp_append.py`) were confirmed present before PR11 via `git stash` verification. PR11 introduced **zero new failures**.
-
----
-
-## Factor Scoring Design (pinned by tests)
-
-| Factor | Weight | Tiers |
-|---|---|---|
-| context_tokens | 30 | <50k→0, 50k→6, 100k→15, 150k→22, ≥180k→30 |
-| subagent_fanout | 25 | 0→0, 1-2→8, 3-5→16, ≥6→25 |
-| weekly_usage_pct | 10 | None/0-49%→0, 50-79%→4, 80-94%→7, ≥95%→10 |
-| repeated_errors | 20 | **DEFERRED to PR17** → 0 |
-| cost_since_last_change | 15 | **DEFERRED to PR17** → 0 |
-
-Maximum score with partial signals = **65** (High band). Critical (≥75) requires PR17.
-
----
-
-## Deviations
-
-None. Implemented exactly as scoped in the orchestration plan.
-
----
-
-## What PR12 Must Know
-
-- `backend/risk.py` is a standalone pure-function module with no DB/network deps.
-- `rule_session_risk()` is in `backend/advisor.py` and follows the same `Recommendation` TypedDict pattern as other rules — safe to call from any future rule orchestrator.
-- The `GET /sessions/{session_id}/risk` endpoint returns `partial_signals=True`; this flag must remain True until PR17 backfills `repeated_errors` and `cost_since_last_change`.
-- Pre-existing test failures (4) are unrelated to PR11 and should be tracked separately.
-- PR12 (budget rules) has no dependency on this PR's code.
+PR12 (redflag surfacing) can consume the Timeline page as its entry point per the plan's handoff note. Key points:
+- `flag_status` is already rendered and color-coded on the timeline
+- `is_expensive` and `is_inefficient` outlier flags are surfaced (PR8 data)
+- The `session_start_time`/`session_end_time` enrichment in `GET /runs/{run_id}` is available for any additional timeline analytics PR12 needs
+- Backend: no schema changes; `GET /runs/{run_id}` is the primary endpoint

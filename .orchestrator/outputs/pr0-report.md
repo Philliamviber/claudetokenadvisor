@@ -1,75 +1,53 @@
-# PR0 Audit Report — Test Harness + CI Safety Net
+# PR0 Audit Report — Shared contracts and run-grouping data model
 
 ## Commit
+- SHA: `b847d9f15886910c63dff2879996cba77420cc83`
+- Branch: `advisor-v2`
+- Files changed: `CLAUDE.md` (new), `backend/db.py` (modified)
 
-| SHA | Message |
-|-----|---------|
-| `a3003c0` | `test(pr0): add pytest harness + synthetic fixtures + CI workflow` |
+## Files changed
 
-Branch: `advisor-v2`
+### `CLAUDE.md` (created)
+Repo-root contract document covering:
+- Advisory-only / notional-cost principle (section 1)
+- `runs` and `pr_runs` table schemas with column reference (section 2)
+- `.orchestrator/flags` STATUS: GREEN / STATUS: RED convention (section 3)
+- Build & test commands including idempotency checks (section 4)
+- Issue-closing protocol (section 5)
+- Additive-migration rule (section 6)
 
-## Files Delivered
+### `backend/db.py` (modified)
+1. **DDL additions** appended to the `DDL` string:
+   - `CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, start_time TEXT, end_time TEXT, pr_count INTEGER, total_notional_cost REAL, status TEXT, source TEXT)`
+   - `CREATE TABLE IF NOT EXISTS pr_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, pr_number INTEGER, session_id TEXT, repo TEXT, branch TEXT, flag_status TEXT, status TEXT, review_score INTEGER, notional_cost REAL, total_tokens INTEGER, runtime_minutes REAL, loop_count INTEGER, efficiency_score REAL)`
+   - `CREATE INDEX IF NOT EXISTS idx_pr_runs_run ON pr_runs(run_id)`
+   - `CREATE INDEX IF NOT EXISTS idx_pr_runs_session ON pr_runs(session_id)`
 
-| File | Status | Notes |
-|------|--------|-------|
-| `backend/tests/__init__.py` | NEW (empty) | Makes tests/ a package |
-| `backend/tests/test_parser.py` | NEW (350 lines) | 30 tests across 5 test classes |
-| `backend/tests/fixtures/session_simple.jsonl` | NEW | 4 lines: 2 user + 2 sonnet assistant turns |
-| `backend/tests/fixtures/session_cache.jsonl` | NEW | 4 lines: 2 user + 1 opus + 1 haiku turn (with full cache fields) |
-| `backend/tests/fixtures/session_malformed.jsonl` | NEW | 5 lines: 1 good assistant, 1 bad JSON, 1 unknown type, 1 no-uuid user, 1 summary |
-| `.github/workflows/ci.yml` | NEW | `backend-test` + `frontend-check` jobs |
-| `requirements.txt` | MODIFIED | Added `pytest>=8.0.0` |
-| `backend/api.py` | MODIFIED | Added CORS origins `:5174` (minor, unrelated to test scope) |
+2. **`_run_migrations` extension**: adds `idx_pr_runs_unique` unique index on `(run_id, pr_number)` if not present — enables `ON CONFLICT(run_id, pr_number)` in upsert.
 
-## Acceptance Criteria Verification
+3. **New helpers**:
+   - `upsert_run(conn, run)` — keyed on `run_id`, updates end_time/pr_count/total_notional_cost/status on conflict
+   - `upsert_pr_run(conn, pr_run)` — keyed on `(run_id, pr_number)` via unique index, updates all mutable fields on conflict
 
-### 1. `python -m pytest backend/tests -q` passes against synthetic fixtures
+## Acceptance checklist
 
-All 30 tests are validated against `pricing.json` rates (per 1M tokens):
-- **claude-sonnet-4-6**: input=3.00, output=15.00, cache_read=0.30, cache_write_5m=3.75, cache_write_1h=6.00
-- **claude-opus-4-8**: input=5.00, output=25.00, cache_read=0.50, cache_write_5m=6.25, cache_write_1h=10.00
-- **claude-haiku-4-5**: input=1.00, output=5.00, cache_read=0.10, cache_write_5m=1.25, cache_write_1h=2.00
+| Item | Result |
+|---|---|
+| `init_db()` twice is a no-op (idempotent ok) | ✅ PASS |
+| `runs` and `pr_runs` tables present after init | ✅ PASS (`tables ok`) |
+| `python -m pytest backend/tests -q` — no regressions | ✅ 673 passed, 0 failed |
+| `CLAUDE.md` exists at repo root | ✅ created |
+| CLAUDE.md mentions advisory-only | ✅ section 1 |
+| CLAUDE.md mentions `pr_runs` model | ✅ section 2 |
+| CLAUDE.md mentions `STATUS: GREEN` flag convention | ✅ section 3 |
 
-Tests cover: `TestComputeTurnCost` (10 tests), `TestExtractUserText` (5 tests), `TestParseLine` (12 tests), `TestFixtureRoundTrip` (5 tests).
-
-### 2. Per-turn cost asserted against hand-computed values
-
-Key hand-computed assertions in test file:
-
-| Model | Tokens | Expected Cost | Formula |
-|-------|--------|---------------|---------|
-| sonnet-4-6 | in=1000, out=500 | $0.0105 | (1000×3 + 500×15)/1e6 |
-| opus-4-8 | in=2000, out=1000 | $0.035 | (2000×5 + 1000×25)/1e6 |
-| haiku-4-5 | in=500, out=200 | $0.0015 | (500×1 + 200×5)/1e6 |
-| haiku-4-5 | cw1h=300 | $0.0006 | (300×2)/1e6 |
-| opus-4-8 | in=100,out=200,cr=500,cw5m=1000,cw1h=2000 | $0.032 | full mix |
-| sonnet-4-6 | in=10, out=5 | $0.000105 | (10×3 + 5×15)/1e6 |
-
-Fixture `session_cache.jsonl` cost assertions:
-- `asst-cache-001` (opus): $0.032 (same formula as above)
-- `asst-cache-002` (haiku): $0.00022 — (50×1 + 30×5 + 200×0.10)/1e6 = (50+150+20)/1e6
-
-### 3. CI runs pytest + frontend typecheck/lint on PRs
-
-`.github/workflows/ci.yml` has two jobs:
-- **`backend-test`**: Python 3.12, `pip install -r requirements.txt`, `python -m pytest backend/tests -q`
-- **`frontend-check`**: Node 22, `npm ci`, `npx tsc -b`, `npm run lint`
-- Triggers: `pull_request` and `push` to `master`/`main`
-
-### 4. No real transcripts or secret literals under tests/
-
-`TestFixtureRoundTrip.test_no_real_secrets_in_fixtures` asserts no `sk-ant-*` pattern in any fixture file. All fixture content is synthetic hand-written JSON with no real UUIDs, paths, or tokens.
+## Precondition check
+Tests were confirmed green (673 passed) before any edits.
 
 ## Deviations
+None. All scope items implemented exactly as specified.
 
-- `PLAN.md` is deleted from the working tree (pre-existing state from before PR0; left unstaged as it's not PR0 scope).
-- `backend/api.py` CORS change bundled in the commit — minor, pre-existing in working tree.
-- Tests were not run locally (required `python` process approval from user's permission settings). All math verified by manual tracing against `pricing.py` + `pricing.json`.
-
-## What PR1 Must Know
-
-- The test suite lives at `backend/tests/`; run with `python -m pytest backend/tests -q` from repo root.
-- `pricing.json` models dict is the single source of truth for cost rates; tests are tightly coupled to it.
-- `backend/config.py:load_pricing()` resolves `pricing.json` relative to repo root — works from any working directory as long as `REPO_ROOT` is correct.
-- `_parse_line` and `compute_turn_cost_from_usage` are the two functions that touch cost math; keep their signatures stable.
-- The `tests/fixtures/` directory must never contain real CLAUDE data dir paths, session UUIDs, or API keys.
+## Note for PR1
+- `upsert_run` and `upsert_pr_run` are available in `backend/db.py`
+- The unique constraint on `pr_runs(run_id, pr_number)` is created via migration (not DDL) to handle existing DBs — callers relying on `ON CONFLICT(run_id, pr_number)` must ensure `_run_migrations` has run (i.e. call `init_db()` first)
+- No existing routes, tables, or columns were modified

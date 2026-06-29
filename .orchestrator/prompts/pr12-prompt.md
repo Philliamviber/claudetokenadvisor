@@ -1,25 +1,30 @@
-﻿# PR12 â€” Budget rules + per-scope soft caps
+﻿# PR12 â€” FR-015 redflag-first failure reporting (closes #16)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR11) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- `budget_rules` table (session/repo-daily/repo-weekly/automation-run); emit advice (not enforcement)
+- Add `backend/failures.py` that, for each red/blocked `pr_runs` row (PR3), produces a compact one-line reason from the redflag file body and any failed acceptance markers, plus a recommended human next action.
+- Expose `GET /runs/{run_id}/failures` returning, redflag-first, each failed PR with: one_line_reason, recommended_action, and links (ids) to the detailed prompt/session; include all redflags in a run-level summary.
+- Surface a "Failures" panel at the top of the run view (Timeline/run detail) listing failed PRs before successful ones, each linking to its prompt/session.
+- Add `backend/tests/test_failures.py` with a red-flag fixture asserting a non-empty one-line reason and a recommended action.
 
 ## Gate / precondition for this PR
-PR5 green (repo attribution) and PR9 green (feed).
+PR3 green (outcomes/status), PR11 green (run view) recommended; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Rules user-editable; status computes against current spend; exactly one deduped feed item per crossing.
-- UI/text states the app advises but cannot enforce a live stop.
+- `python -m pytest backend/tests/test_failures.py -q` passes.
+- TestClient `GET /runs/{run_id}/failures` returns redflag-first entries each with `one_line_reason`, `recommended_action`, and a session/prompt link id; the run summary lists every redflag.
+- `cd frontend && npm run build` succeeds.
+- `gh issue close 16`; shows `CLOSED`.
 
 ## Handoff note from the plan
-Budget status ties into cost-by-repo/branch (PR13).
+Failure triage complete; overnight runs are reviewable at a glance.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

@@ -1,25 +1,31 @@
-﻿# PR5 â€” Derive repo_name + context_tokens_estimate
+﻿# PR5 â€” FR-004 + FR-005 prompt encoding and truncation gates (closes #5, #6)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR4) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Additive nullable columns on `events`: `repo_name` (last segment of `cwd`) and
+- Add `backend/promptcheck.py` with pure deterministic functions: `scan_encoding(text)` flags replacement chars (U+FFFD), common mojibake sequences, broken bullets/arrows, and malformed markdown, returning count + locations + an ASCII-safe preview; `scan_truncation(text)` flags scope bullets ending in dangling conjunctions/commas/open parens or unbalanced markdown, returning a 0-1 truncation_score + the suspicious line + a blocking_reason.
+- Add an additive `quality TEXT` (JSON) column to `prompts` via `_run_migrations`; store the latest scan summary there on ingest or on demand.
+- Add routes `GET /prompts/{id}/safety` returning both scans, and a batch `GET /prompts/safety/summary` for counts above threshold; gate nothing live (advisory) but expose a `would_block` boolean for users who wire it into their own flow.
+- In `frontend/src/pages/PromptDetail.tsx` highlight corrupted characters and the suspicious truncated line; show suggested ASCII-safe replacement.
+- Add `backend/tests/test_promptcheck.py` with mojibake, clean, and mid-sentence-truncated fixtures.
 
 ## Gate / precondition for this PR
-PR2 green (timestamps normalized).
+PR0 green (`quality` migration pattern available); pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Columns populate on re-ingest; context estimate matches the locked formula on a fixture.
-- Migration is additive/idempotent; backup taken before touching the live DB.
+- `python -m pytest backend/tests/test_promptcheck.py -q` passes, asserting a known-mojibake string yields `encoding_warning_count > 0` and a clean string yields 0.
+- TestClient `/prompts/{id}/safety` returns `encoding` and `truncation` blocks with `would_block` reflecting the threshold.
+- `cd frontend && npm run build` succeeds.
+- `gh issue close 5 && gh issue close 6`; both show `CLOSED`.
 
 ## Handoff note from the plan
-Enables cost-by-repo (PR13) and the context bloat tracker (PR8) with no new extraction.
+`promptcheck.py` provides the deterministic checks PR6 aggregates into quality scoring.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

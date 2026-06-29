@@ -1,25 +1,31 @@
-﻿# PR10 â€” Weekly + session burn forecast
+﻿# PR10 â€” FR-014 prompt boilerplate deduplication advisor (closes #15)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR9) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Project weekly usage at current pace; time-to-50/80/90/100%; reset-aware safe-to-continue advice (C1,
+- Add `backend/dedup.py` that hashes normalized prompt sections (split on blank lines / markdown headers) across `prompts`, finds sections repeated across many prompts, and estimates repeated token cost (token count * occurrences * representative rate from `pricing.json`).
+- For each repeated section, suggest the exact content to move into shared context (CLAUDE.md / plan.md / a shared prompt prefix) with the estimated token + notional-cost saving.
+- Expose `GET /advisor/boilerplate` returning ranked repeated sections with `repeated_token_count`, occurrence count, and the move-to suggestion; integrate into the `recommendations` feed via `advisor.py`.
+- Surface the top repeated sections + savings in `frontend/src/pages/Advisor.tsx`.
+- Add `backend/tests/test_dedup.py` with fixtures containing an identical boilerplate block across several prompts.
 
 ## Gate / precondition for this PR
-PR2 green (correct windows) and PR7 green (feed).
+PR0 green; `prompts` populated; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Projected weekly % + the four time-to-threshold values render; plain-English recommendation emitted.
-- With caps unknown: absolute totals + reset countdown, no fake %.
+- `python -m pytest backend/tests/test_dedup.py -q` passes, asserting a block repeated in N prompts is detected with `occurrences == N` and a positive `repeated_token_count`.
+- TestClient `GET /advisor/boilerplate` returns ranked sections each with a concrete move-to suggestion and estimated saving.
+- `cd frontend && npm run build` succeeds.
+- `gh issue close 15`; shows `CLOSED`.
 
 ## Handoff note from the plan
-Forecasting feeds the budget warnings (PR12) and risk score (PR11).
+Boilerplate savings surfaced in the advisor feed.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

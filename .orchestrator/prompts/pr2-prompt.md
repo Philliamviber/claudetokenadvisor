@@ -1,26 +1,32 @@
-﻿# PR2 â€” Timestamp + append + upsert hardening
+﻿# PR2 â€” FR-002 PR run grouping across spawned sessions (closes #3)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR1) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Normalize timestamps to a canonical UTC form at parse time; sort/compare on that (BUG-5, CTA-004).
-- Advance the append offset only past newline-terminated lines; never lose a completed line behind a
+- Add `backend/runs.py` that reconstructs orchestration runs from data already in the DB plus, when present, the repo's `.orchestrator/` artifacts.
+- Authoritative path: when `<repo>/.orchestrator/prompts/pr<N>.md` and `flags/*flagpr<N>.md` exist, derive one `runs` row and one `pr_runs` row per PR, linking each PR to the Claude Code `session_id(s)` whose `cwd` matches the repo and whose timestamps fall in that PR's window; set `source='orchestrator'`.
+- Inferred path (no `.orchestrator/`): cluster non-lifecycle sessions sharing `repo_name` + `git_branch` into a run when consecutive starts are under a 30-minute gap; number `pr_number` by order; set `source='inferred'`, `flag_status='unknown'`.
+- Persist via `upsert_run` / `upsert_pr_run`; roll up `pr_runs.notional_cost`, `total_tokens`, `runtime_minutes` from member sessions, and `runs.total_notional_cost` / `pr_count` from member PRs.
+- Add routes `GET /runs` (rollup list, newest-first) and `GET /runs/{run_id}` (parent + child `pr_runs` with cost, tokens, runtime, review_score, status) reusing the existing `_rows_to_list` helper; distinguish initial-prompt cost from total PR cost in the child rows.
+- Add `backend/tests/test_runs.py` with synthetic sessions for both the orchestrator and inferred paths.
 
 ## Gate / precondition for this PR
-PR0 green.
+PR1 green; `runs`/`pr_runs` tables exist; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Mixed `Z`/`+00:00` + varying fractional digits sort correctly; window-boundary test passes.
-- Append a partial then a completed line, re-ingest → no event lost.
+- `python -m pytest backend/tests/test_runs.py -q` passes, asserting a synthetic 20-PR fixture yields one parent run with 20 child `pr_runs`.
+- TestClient `GET /runs` returns at least the synthetic run; `GET /runs/{run_id}` returns child rows each carrying `notional_cost`, `total_tokens`, `runtime_minutes`, and `pr_number`.
+- Inferred-path test produces `source='inferred'` and `flag_status='unknown'` rows without crashing when `.orchestrator/` is absent.
+- `gh issue close 3`; `gh issue view 3 --json state` shows `CLOSED`.
 
 ## Handoff note from the plan
-Correct ordering underpins windows, forecasting, and the context series; `parser.py`/`sessions.py`/`db.py` hardened.
+`runs`/`pr_runs` populated; PR3 fills `flag_status`/`status`, PR8 fills `efficiency_score`, PR11 renders the timeline.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

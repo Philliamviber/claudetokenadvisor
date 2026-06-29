@@ -1,25 +1,30 @@
-﻿# PR8 â€” Context bloat tracker + compact/clear/split engine
+﻿# PR8 â€” FR-008 per-PR efficiency scoring (closes #9)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR7) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Context-size-over-time per session with banded notes at 50k/100k/150k/180k + cost-growth ratio (C3,
+- Add `backend/efficiency.py` computing a 1-10 efficiency score per `pr_runs` row, normalizing cost_per_pr, tokens_per_pr, runtime_minutes, cache_hit_ratio (PR4), review_score, status (PR3), redflag_status, and loop_count (PR7) against the run's peers; document the formula and weights inline.
+- Persist into `pr_runs.efficiency_score`; flag the top-3 most expensive and least efficient PRs in a run; add an advisor explanation of why a PR scored poorly via `advisor.py`.
+- Expose efficiency_score + outlier flags on `GET /runs/{run_id}`; add `GET /runs/{run_id}/efficiency` returning the ranked list with per-PR rationale.
+- Surface the ranked PRs + score in the run detail UI (extend PR11's page, or Advisor page if earlier).
+- Add `backend/tests/test_efficiency.py` asserting a cheap clean green PR outscores an expensive red looping PR.
 
 ## Gate / precondition for this PR
-PR7 green.
+PR4 green (cache/cost inputs), PR7 green (loop_count) ; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Series renders per session; threshold notes at the right bands.
-- compact ≥150k-active; clear on repo/branch/topic change under high context; split on ≥3 task types —
+- `python -m pytest backend/tests/test_efficiency.py -q` passes, asserting monotonic ordering on the synthetic fixture and scores bounded to 1-10.
+- TestClient `GET /runs/{run_id}/efficiency` returns ranked PRs each with a numeric score and a rationale string; top-3 expensive/inefficient flags are present.
+- `gh issue close 9`; shows `CLOSED`.
 
 ## Handoff note from the plan
-First user-visible "active advisor" behavior; pause-on-3-errors rule activates later in PR17.
+`pr_runs.efficiency_score` populated; the run timeline (PR11) can color PRs by efficiency.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

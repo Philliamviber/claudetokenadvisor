@@ -1,3 +1,4 @@
 STATUS: GREEN
-Branch: advisor-v2 @ a3003c0
-PR1 handoff: pytest harness (30 tests, 3 synthetic fixtures, no secrets) and CI workflow are committed; green suite is now the regression gate — PR1 may build on top of this branch.
+Branch: advisor-v2
+SHA: b847d9f15886910c63dff2879996cba77420cc83
+PR1 handoff: `runs` and `pr_runs` tables live in DB; `upsert_run`/`upsert_pr_run` in `backend/db.py`; CLAUDE.md at repo root; 673 tests green; unique index on (run_id, pr_number) created via `_run_migrations` — call `init_db()` before using upserts.

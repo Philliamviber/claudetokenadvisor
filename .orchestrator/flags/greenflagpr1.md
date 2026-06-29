@@ -1,3 +1,7 @@
 STATUS: GREEN
-Branch: advisor-v2 @ see `git log --oneline -1` after commit
-PR2 handoff: CTA-003 audit complete — subagent linkage confirmed (file-path + parentUuid field present); context_tokens_estimate derivable from existing events columns; tool_use/tool_result blocks confirmed in raw_json. PR4 must extract parent-session UUID from subagent file paths (primary) and validate parent_uuid column value on sidechain events (secondary). PR16 gate met. No blockers.
+Branch: advisor-v2
+SHA: 287b9c13f9b6dfec002e7a638f78e58bfb7a4f0e
+Tests: 683 passed (10 new lifecycle tests), 0 failed
+Build: frontend npm run build ✅
+Issue: #2 CLOSED
+PR2 note: Use `WHERE is_lifecycle = 0` on sessions joins; `lifecycle_count` in /stats is ready.

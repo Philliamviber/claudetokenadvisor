@@ -1,24 +1,30 @@
-﻿# PR11 â€” Session risk score (available factors)
+﻿# PR11 â€” FR-012 scheduler/run timeline visualization (closes #13)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR10) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- 0–100 weighted score + Low/Med/High/Critical using context (30), subagent fan-out (25), weekly usage
+- Add a `frontend/src/pages/Timeline.tsx` route (and nav entry in `frontend/src/components/Nav.tsx`) that calls `GET /runs` and `GET /runs/{run_id}` and renders a per-run timeline: each PR as a bar positioned by start/end with runtime, status color (from PR3), and notional cost.
+- Visually distinguish lifecycle/empty sessions (PR1) and highlight long-running or high-cost PRs (and low efficiency from PR8 when present).
+- Show gaps, retries, and failed attempts; clicking a PR drills to its session then prompt (reuse existing PromptDetail navigation).
+- Add `frontend/src/api.ts` functions `getRuns()` / `getRun(run_id)` with TS interfaces mirroring the PR2/PR3 responses.
+- No backend change beyond what PR2/PR3 already expose; if a needed field is missing, add it additively to `GET /runs/{run_id}`.
 
 ## Gate / precondition for this PR
-PR4 green (fan-out trustworthy) and PR7 green.
+PR2 + PR3 green (run + outcome data on the API); pytest green; `frontend` builds.
 
 ## Acceptance â€” you must be able to demonstrate
-- Each threshold band pinned by tests; label + top factors + recommendation render.
+- `cd frontend && npm run build` succeeds with the new route wired into the nav.
+- With a seeded run, the timeline renders all PRs in order, empty sessions are visually distinct, and status colors match `GET /runs/{run_id}`.
+- `gh issue close 13`; shows `CLOSED`.
 
 ## Handoff note from the plan
-Risk label drives feed actions; completed in PR17.
+Run timeline is the home for efficiency (PR8) and redflag (PR12) surfacing.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

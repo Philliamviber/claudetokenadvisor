@@ -1,24 +1,30 @@
-﻿# PR9 â€” Advisor recommendation feed API
+﻿# PR9 â€” FR-013 model recommendation per PR task type (closes #14)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR8) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- One API returning the feed newest/most-severe first, deduped by `(session_id, type)` within a window,
+- Extend `backend/model_rec.py` (which already maps recommended-vs-actual model by task across sessions) to roll up per `pr_runs` row: classify each PR via `classify.py` (task types already include planning/implementation/code_review/security_review/testing/documentation/release/debugging/automation), attach recommended model, actual model used, and a mismatch flag.
+- Add per-run potential-savings: sum notional cost that would shift if mismatched PRs used the recommended cheaper model (using `pricing.json` rates), exposed as a dollar estimate with the advisory-only caveat.
+- Expose `GET /runs/{run_id}/model-recommendations` and extend the existing `/model-recommendations/by-task` to accept an optional `run_id`.
+- Show per-PR task classification + recommended-vs-actual + run savings in the run UI.
+- Add `backend/tests/test_model_rec_run.py` for the per-run rollup and savings math.
 
 ## Gate / precondition for this PR
-PR7 green (table exists); PR8 producing recommendations.
+PR2 green (`pr_runs`); `model_rec.py`/`classify.py` importable; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Each item exposes severity + reason + evidence + suggested_action; acknowledging hides it; no
+- `python -m pytest backend/tests/test_model_rec_run.py -q` passes, asserting a docs PR run on Opus is flagged as a mismatch with a positive savings estimate.
+- TestClient `GET /runs/{run_id}/model-recommendations` returns per-PR task_type, recommended_model, actual model, has_mismatch, and a run-level `potential_savings_usd`.
+- `gh issue close 14`; shows `CLOSED`.
 
 ## Handoff note from the plan
-The single actionable surface the frontend (PR18) renders.
+Per-run model guidance available alongside efficiency scoring in the run view.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.

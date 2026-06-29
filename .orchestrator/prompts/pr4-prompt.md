@@ -1,25 +1,31 @@
-﻿# PR4 â€” Subagent token attribution fix (BUG-2)
+﻿# PR4 â€” FR-003 + FR-007 cost split and cache economics (closes #4, #8)
 
 You are implementing exactly ONE pull request scope for the project
-**ClaudeTokenAdvisor — Advisor Orchestration Run-Sequence**. This is a FRESH session: you have no memory of prior PRs. Treat
+**ClaudeTokenAdvisor v6.0 - Issue-Resolution Plan (orchestrator-runnable)**. This is a FRESH session: you have no memory of prior PRs. Treat
 the current repo working tree (already at the branch left by PR3) as your
 starting ground truth. Read only what you need â€” do not re-derive the whole
 design. Token efficiency is a hard requirement.
 
-(Source plan: plan.md)
+(Source plan: new60plan.md)
 
 ## Your scope (do ONLY this)
-- Using the PR1 audit's confirmed linkage, stitch subagent (`agent-*.jsonl`) turns into their parent
+- Extend the prompt drill-down: in `backend/api.py` `/prompts/{id}` add an `initial_prompt_share` block giving the prompt's notional cost, its parent session's total notional cost, and the percentage share, with a `flag_optimize_loop` boolean true when the initial prompt is under 10% of session cost.
+- Add cache-economics aggregates: a `GET /cache-economics` route (and a per-run variant on `GET /runs/{run_id}`) returning cache_read_tokens, cache_write_5m/1h tokens, cache hit ratio (cache_read / total), and the repeated cache-write cost across a run's fresh sessions, reusing `pricing.compute_turn_cost`.
+- Add an advisor rule in `backend/advisor.py` that explains whether cache behavior is healthy and estimates repeated fresh-session overhead, following the existing `Recommendation` shape and `save_recommendation` flow.
+- In `frontend/src/pages/PromptDetail.tsx` show the initial-vs-session share; add a "Cache economics" `ChartCard` to `frontend/src/pages/Stats.tsx` (reuse Recharts + `fmtTokens`/`fmtCost`).
+- Add `backend/tests/test_cost_split.py` and `backend/tests/test_cache_econ.py` with hand-computed expectations.
 
 ## Gate / precondition for this PR
-PR1 audit complete (linkage known) and PR2 green.
+PR1 green (lifecycle-clean totals); `cost_breakdown` present on `/prompts/{id}`; pytest green.
 
 ## Acceptance â€” you must be able to demonstrate
-- Cross-session fixture: subagent tokens attributed to the correct parent prompt.
-- Parent prompt total = sum of its turns including rolled-up subagents.
+- `python -m pytest backend/tests/test_cost_split.py backend/tests/test_cache_econ.py -q` passes.
+- TestClient `/prompts/{id}` includes `initial_prompt_share` with `pct_of_session` and `flag_optimize_loop`; `/cache-economics` returns a numeric `cache_hit_ratio`.
+- `cd frontend && npm run build` succeeds.
+- `gh issue close 4 && gh issue close 8`; both show `CLOSED`.
 
 ## Handoff note from the plan
-Unblocks all agent analytics (PR14/PR15); subagent token cost is now trustworthy.
+Cache + cost-split metrics available as efficiency-score inputs for PR8.
 
 ## How to work
 - Implement the scope on the current branch. Make focused commits.
