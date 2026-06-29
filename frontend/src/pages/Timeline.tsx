@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getRuns, getRunDetail } from '../api';
-import type { OrchestratorRun, RunDetail, PrRun } from '../api';
+import { getRuns, getRunDetail, getRunFailures } from '../api';
+import type { OrchestratorRun, RunDetail, PrRun, RunFailuresResponse } from '../api';
 import { fmtCost, fmtDate } from '../utils';
 
 // ── Status colour map (PR3 convention) ────────────────────────────────────────
@@ -207,6 +207,75 @@ function PrBar({
         {isExpensive && <span title="High cost">💸</span>}
         {isInefficient && <span title="Low efficiency">⚠</span>}
       </div>
+    </div>
+  );
+}
+
+// ── Failures panel (FR-015) ───────────────────────────────────────────────────
+
+function FailuresPanel({
+  failures,
+  onSessionClick,
+}: {
+  failures: RunFailuresResponse;
+  onSessionClick: (sessionId: string) => void;
+}) {
+  if (failures.failures.length === 0) return null;
+
+  const { redflag_count, blocked_count } = failures.run_summary;
+  const summaryParts: string[] = [];
+  if (redflag_count > 0) summaryParts.push(`${redflag_count} red flag${redflag_count !== 1 ? 's' : ''}`);
+  if (blocked_count > 0) summaryParts.push(`${blocked_count} blocked`);
+
+  return (
+    <div
+      className="mb-6 rounded-lg border-2 overflow-hidden"
+      style={{ borderColor: '#dc2626', background: '#fff8f8' }}
+    >
+      <div
+        className="px-4 py-2 flex items-center justify-between"
+        style={{ background: '#fee2e2', borderBottom: '1px solid #fca5a5' }}
+      >
+        <span className="font-semibold text-sm" style={{ color: '#991b1b' }}>
+          Failures — {summaryParts.join(', ')}
+        </span>
+        <span className="text-xs" style={{ color: '#b91c1c' }}>
+          Redflag-first &middot; click session to drill in
+        </span>
+      </div>
+      <ul className="divide-y" style={{ borderColor: '#fecaca' }}>
+        {failures.failures.map(f => (
+          <li key={f.pr_number} className="px-4 py-3">
+            <div className="flex items-start gap-3">
+              <span
+                className="mt-0.5 shrink-0 px-2 py-0.5 rounded font-bold text-xs"
+                style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #dc2626' }}
+              >
+                PR{f.pr_number}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium" style={{ color: '#1e293b' }}>
+                  {f.one_line_reason}
+                </p>
+                <p className="text-xs mt-1" style={{ color: '#64748b' }}>
+                  <span className="font-semibold">Recommended action:</span>{' '}
+                  {f.recommended_action}
+                </p>
+              </div>
+              {f.session_id && (
+                <button
+                  className="shrink-0 text-xs px-2 py-1 rounded"
+                  style={{ background: 'var(--accent-light)', color: 'var(--accent)' }}
+                  onClick={() => onSessionClick(f.session_id!)}
+                  title="View session prompts"
+                >
+                  Session →
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -471,6 +540,7 @@ export default function Timeline() {
   const [runs, setRuns] = useState<OrchestratorRun[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<RunDetail | null>(null);
+  const [failures, setFailures] = useState<RunFailuresResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -491,8 +561,15 @@ export default function Timeline() {
     if (!selectedId) return;
     setDetailLoading(true);
     setDetail(null);
-    getRunDetail(selectedId)
-      .then(setDetail)
+    setFailures(null);
+    Promise.all([
+      getRunDetail(selectedId),
+      getRunFailures(selectedId),
+    ])
+      .then(([d, f]) => {
+        setDetail(d);
+        setFailures(f);
+      })
       .catch(e => setError(String(e)))
       .finally(() => setDetailLoading(false));
   }, [selectedId]);
@@ -552,6 +629,13 @@ export default function Timeline() {
 
             {detailLoading && (
               <p className="text-sm opacity-60">Loading timeline…</p>
+            )}
+
+            {!detailLoading && failures && failures.failures.length > 0 && (
+              <FailuresPanel
+                failures={failures}
+                onSessionClick={sid => navigate(`/prompts?session_id=${encodeURIComponent(sid)}`)}
+              />
             )}
 
             {!detailLoading && detail && (

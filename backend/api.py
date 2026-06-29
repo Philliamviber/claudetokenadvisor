@@ -2399,6 +2399,38 @@ def get_boilerplate(
 
 
 # ---------------------------------------------------------------------------
+# Routes: Failure reporting (FR-015, PR12)
+# ---------------------------------------------------------------------------
+
+@app.get("/runs/{run_id}/failures")
+def get_run_failures_route(run_id: str):
+    """
+    FR-015 — Redflag-first failure report for an orchestration run.
+
+    Returns all failed (redflag/blocked) pr_runs ordered redflag-first, each with:
+      pr_number, flag_status, status, one_line_reason, recommended_action,
+      session_id (link to session/prompts), pr_run_id.
+
+    run_summary.redflags lists every red-flag pr_number in the run.
+    Reads redflag file bodies from .orchestrator/flags/ at the repo root.
+    Advisory only — notional values are estimates.
+    """
+    from .failures import get_run_failures  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        run_row = conn.execute(
+            "SELECT run_id FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        return get_run_failures(conn, run_id)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
 

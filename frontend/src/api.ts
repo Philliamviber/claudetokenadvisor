@@ -559,6 +559,31 @@ export const getBoilerplate = (min_occurrences = 2) =>
     })
     .then(r => r.data);
 
+// ── Failure reporting (FR-015) ────────────────────────────────────────────
+
+export interface FailureEntry {
+  pr_number: number;
+  flag_status: string;
+  status: string;
+  one_line_reason: string;
+  recommended_action: string;
+  session_id: string | null;
+  pr_run_id: number;
+}
+
+export interface RunFailuresResponse {
+  run_id: string;
+  failures: FailureEntry[];
+  run_summary: {
+    redflag_count: number;
+    redflags: number[];
+    blocked_count: number;
+  };
+}
+
+export const getRunFailures = (run_id: string) =>
+  api.get<RunFailuresResponse>(`/runs/${run_id}/failures`).then(r => r.data);
+
 // ── CSV export ─────────────────────────────────────────────────────────────
 
 export type ExportScope =
