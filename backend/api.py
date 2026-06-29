@@ -1910,13 +1910,18 @@ def get_agents_ranking(days: int = Query(7, ge=1, le=365)):
 # ---------------------------------------------------------------------------
 
 @app.get("/model-recommendations/by-task")
-def get_model_recommendations(days: int = Query(7, ge=1, le=365)):
+def get_model_recommendations(
+    days: int = Query(7, ge=1, le=365),
+    run_id: Optional[str] = Query(None),
+):
     """
     C9 — Recommended-vs-actual model by task type, with mismatch flag.
 
     Conservative recommendation: cheapest model adequate for the task type.
     has_mismatch=true when a costlier model was used for the majority of sessions.
     advice is a plain-English suggestion when a mismatch is detected.
+
+    run_id: when supplied, restricts the analysis to sessions in that run (ignores days).
 
     Advisory only — ClaudeTokenAdvisor cannot enforce model choice.
     All notional cost values are estimates.
@@ -1929,13 +1934,14 @@ def get_model_recommendations(days: int = Query(7, ge=1, le=365)):
     )
     conn = get_conn()
     try:
-        by_task = get_model_recommendations_by_task(conn, days=days)
+        by_task = get_model_recommendations_by_task(conn, days=days, run_id=run_id)
         aggregate = get_model_recommendations_aggregate(conn, days=days)
         return {
             "by_task":              by_task,
             "aggregate":            aggregate,
             "recommendation_table": TASK_MODEL_RECOMMENDATIONS,
             "days":                 days,
+            "run_id":               run_id,
             "note":                 ADVISORY_NOTE,
         }
     finally:
@@ -2115,6 +2121,43 @@ def get_run_budget_status(
             conn, run_id, cap_dollars=cap_dollars, orchestrator_dir=orch_dir
         )
         return result
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Routes: Per-run model recommendations (FR-013, PR9)
+# ---------------------------------------------------------------------------
+
+@app.get("/runs/{run_id}/model-recommendations")
+def get_run_model_recommendations_route(run_id: str):
+    """
+    FR-013 — Per-PR model recommendation rollup for an orchestration run.
+
+    For each pr_run returns: pr_number, task_type, recommended_model,
+    actual_model, has_mismatch, potential_savings_usd.
+
+    Run-level potential_savings_usd is the sum across all mismatched PRs.
+    Savings are estimated from pricing.json rates applied to actual token counts.
+
+    Advisory only — ClaudeTokenAdvisor cannot enforce model choice.
+    All notional cost values are estimates.
+    """
+    from .model_rec import get_run_model_recommendations  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        run_row = conn.execute(
+            "SELECT run_id FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        result = get_run_model_recommendations(conn, run_id)
+        return {
+            "run_id": run_id,
+            **result,
+        }
     finally:
         conn.close()
 

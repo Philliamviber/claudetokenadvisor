@@ -11,6 +11,7 @@ import {
   getExportUrl,
   getRuns,
   getRunEfficiency,
+  getRunModelRecs,
 } from '../api';
 import type {
   Recommendation,
@@ -20,6 +21,8 @@ import type {
   OrchestratorRun,
   RunEfficiency,
   EfficiencyRankedPr,
+  RunModelRecsResponse,
+  PrModelRec,
 } from '../api';
 import { fmtCost, fmtTokens, fmtDate, fmtDuration } from '../utils';
 
@@ -317,6 +320,114 @@ function ScoreBadge({ score }: { score: number }) {
   );
 }
 
+// ── Model recommendations panel (FR-013) ────────────────────────────────────
+
+const _MODEL_SHORT: Record<string, string> = {
+  'claude-opus-4-8':   'Opus',
+  'claude-sonnet-4-6': 'Sonnet',
+  'claude-haiku-4-5':  'Haiku',
+  'claude-fable-5':    'Fable',
+};
+const _modelLabel = (m: string | null) =>
+  m ? (_MODEL_SHORT[m] ?? m.replace('claude-', '')) : '—';
+
+function ModelRecsPanel({ runId }: { runId: string }) {
+  const [data, setData] = useState<RunModelRecsResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!runId) return;
+    setLoading(true);
+    setError(null);
+    getRunModelRecs(runId)
+      .then(d => setData(d))
+      .catch(e => setError(String(e)))
+      .finally(() => setLoading(false));
+  }, [runId]);
+
+  if (!runId) return null;
+
+  return (
+    <div
+      className="mt-4 rounded-lg border p-4"
+      style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex items-center justify-between mb-2">
+        <h3 className="text-sm font-semibold" style={{ color: 'var(--text)' }}>
+          Model Recommendations
+        </h3>
+        {data && data.potential_savings_usd > 0 && (
+          <span
+            className="text-xs px-2 py-0.5 rounded font-medium"
+            style={{ background: '#fef3c7', color: '#92400e' }}
+          >
+            Est. savings: ${data.potential_savings_usd.toFixed(4)}
+          </span>
+        )}
+      </div>
+
+      {loading && (
+        <p className="text-xs opacity-60 py-2" style={{ color: 'var(--text-muted)' }}>
+          Loading model recommendations…
+        </p>
+      )}
+      {error && (
+        <p className="text-xs py-2" style={{ color: '#991b1b' }}>{error}</p>
+      )}
+
+      {!loading && data && data.per_pr.length === 0 && (
+        <p className="text-xs opacity-60 py-2" style={{ color: 'var(--text-muted)' }}>
+          No PR data for this run.
+        </p>
+      )}
+
+      {!loading && data && data.per_pr.length > 0 && (
+        <>
+          <table className="w-full text-xs mt-1">
+            <thead>
+              <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                {['PR', 'Task', 'Recommended', 'Actual', 'Mismatch', 'Est. Savings'].map(h => (
+                  <th key={h} className="text-left py-1 pr-3 opacity-60 font-medium">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.per_pr.map((pr: PrModelRec) => (
+                <tr key={pr.pr_number} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <td className="py-1.5 pr-3 font-mono">PR{pr.pr_number}</td>
+                  <td className="py-1.5 pr-3">{pr.task_type}</td>
+                  <td className="py-1.5 pr-3 font-mono">{_modelLabel(pr.recommended_model)}</td>
+                  <td className="py-1.5 pr-3 font-mono">{_modelLabel(pr.actual_model)}</td>
+                  <td className="py-1.5 pr-3">
+                    {pr.has_mismatch ? (
+                      <span className="px-1.5 py-0.5 rounded text-xs" style={{ background: '#fee2e2', color: '#991b1b' }}>
+                        yes
+                      </span>
+                    ) : (
+                      <span className="text-xs opacity-40">—</span>
+                    )}
+                  </td>
+                  <td className="py-1.5 pr-3">
+                    {pr.potential_savings_usd > 0
+                      ? `$${pr.potential_savings_usd.toFixed(4)}`
+                      : <span className="opacity-40">—</span>
+                    }
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mt-2 text-xs opacity-40" style={{ color: 'var(--text)' }}>
+            {data.advisory_note}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+
 // ── Efficiency rankings panel ───────────────────────────────────────────────
 
 function EfficiencyPanel() {
@@ -459,6 +570,8 @@ function EfficiencyPanel() {
           </p>
         </>
       )}
+
+      {selectedRunId && <ModelRecsPanel runId={selectedRunId} />}
     </div>
   );
 }

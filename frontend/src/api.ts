@@ -507,6 +507,27 @@ export const getAgentsRanking = (days = 7) =>
 export const getCacheEconomics = () =>
   api.get<CacheEconomics>('/cache-economics', { params: { emit_recommendations: false } }).then(r => r.data);
 
+// ── Per-run model recommendations (FR-013) ─────────────────────────────────
+
+export interface PrModelRec {
+  pr_number: number;
+  task_type: string;
+  recommended_model: string | null;
+  actual_model: string | null;
+  has_mismatch: boolean;
+  potential_savings_usd: number;
+}
+
+export interface RunModelRecsResponse {
+  run_id: string;
+  per_pr: PrModelRec[];
+  potential_savings_usd: number;
+  advisory_note: string;
+}
+
+export const getRunModelRecs = (run_id: string) =>
+  api.get<RunModelRecsResponse>(`/runs/${run_id}/model-recommendations`).then(r => r.data);
+
 // ── CSV export ─────────────────────────────────────────────────────────────
 
 export type ExportScope =
