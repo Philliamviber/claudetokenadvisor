@@ -2012,6 +2012,53 @@ def get_run(run_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Routes: Run budget status (FR-006/FR-011, PR7)
+# ---------------------------------------------------------------------------
+
+@app.get("/runs/{run_id}/budget-status")
+def get_run_budget_status(
+    run_id: str,
+    cap_dollars: Optional[float] = Query(None),
+    write_report: bool = Query(False),
+):
+    """
+    FR-006/FR-011 — Budget status for an orchestration run.
+
+    Returns: pct_used, warn (>=75%), stop (>=100%), over_budget,
+    crossing_pr_number (first PR crossing warn threshold), cap_dollars,
+    current_spend, stop_report_path.
+
+    cap_dollars: override the budget cap; if omitted, uses the matching
+    automation_run budget rule (if any).
+
+    write_report: when true and warn/stop is triggered, writes a machine-readable
+    stop report to .orchestrator/outputs/.
+
+    ClaudeTokenAdvisor advises only — it cannot stop a live run.
+    Notional spend values are estimates.
+    """
+    from .budgets import evaluate_run_budget  # noqa: PLC0415
+    from .config import REPO_ROOT  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        run_row = conn.execute(
+            "SELECT run_id FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not run_row:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        orch_dir = (REPO_ROOT / ".orchestrator" / "outputs") if write_report else None
+
+        result = evaluate_run_budget(
+            conn, run_id, cap_dollars=cap_dollars, orchestrator_dir=orch_dir
+        )
+        return result
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Routes: Cache economics (FR-007, PR4)
 # ---------------------------------------------------------------------------
 

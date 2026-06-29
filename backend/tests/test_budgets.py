@@ -570,3 +570,288 @@ class TestBudgetsNoNetworkCalls:
             assert lib not in source, (
                 f"budgets.py must not import {lib!r} — no network calls allowed"
             )
+
+
+# ---------------------------------------------------------------------------
+# Run-level budget tests (PR7 — FR-006/FR-011)
+# ---------------------------------------------------------------------------
+
+_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id               TEXT PRIMARY KEY,
+    repo                 TEXT,
+    branch               TEXT,
+    start_time           TEXT,
+    end_time             TEXT,
+    pr_count             INTEGER,
+    total_notional_cost  REAL,
+    status               TEXT,
+    source               TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pr_runs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id           TEXT,
+    pr_number        INTEGER,
+    session_id       TEXT,
+    repo             TEXT,
+    branch           TEXT,
+    flag_status      TEXT,
+    status           TEXT,
+    review_score     INTEGER,
+    notional_cost    REAL,
+    total_tokens     INTEGER,
+    runtime_minutes  REAL,
+    loop_count       INTEGER,
+    efficiency_score REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_runs_unique ON pr_runs(run_id, pr_number);
+"""
+
+
+def _make_run_conn() -> sqlite3.Connection:
+    """In-memory DB with events, budget_rules, recommendations, runs, and pr_runs."""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        _EVENTS_DDL + _RECOMMENDATIONS_DDL + _BUDGET_RULES_DDL + _RUNS_DDL
+    )
+    conn.commit()
+    return conn
+
+
+def _insert_run(conn, run_id, repo="myrepo", total_cost=0.0):
+    conn.execute(
+        """
+        INSERT INTO runs (run_id, repo, status, source, total_notional_cost)
+        VALUES (?, ?, 'complete', 'orchestrator', ?)
+        """,
+        (run_id, repo, total_cost),
+    )
+
+
+def _insert_pr_run_cost(conn, run_id, pr_number, notional_cost=0.0, session_id=None):
+    conn.execute(
+        """
+        INSERT INTO pr_runs (run_id, pr_number, notional_cost, session_id)
+        VALUES (?, ?, ?, ?)
+        """,
+        (run_id, pr_number, notional_cost, session_id),
+    )
+
+
+class TestRunLevelBudget:
+    """FR-006/FR-011 — evaluate_run_budget correctness."""
+
+    def test_over_cap_over_budget_true(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 3.0)
+        _insert_pr_run_cost(conn, "run-1", 1, 4.0)   # total 7.0 > cap 5.0
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert result["over_budget"] is True
+        assert result["pct_used"] == pytest.approx(140.0, abs=0.1)
+
+    def test_crossing_pr_number_identified(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 2.0)   # cum=2.0 < 75%*5.0=3.75
+        _insert_pr_run_cost(conn, "run-1", 1, 2.0)   # cum=4.0 >= 3.75 → crossing
+        _insert_pr_run_cost(conn, "run-1", 2, 2.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert result["crossing_pr_number"] == 1
+
+    def test_warn_at_75_pct(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 3.75)  # exactly 75% of 5.0
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert result["warn"] is True
+        assert result["stop"] is False
+
+    def test_stop_at_100_pct(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 5.0)  # exactly 100%
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert result["stop"] is True
+        assert result["over_budget"] is True
+
+    def test_under_budget_no_warn(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 3.0)  # 60% of 5.0
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert result["warn"] is False
+        assert result["stop"] is False
+        assert result["over_budget"] is False
+
+    def test_no_budget_rule_returns_null_cap(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 10.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1")   # no cap_dollars, no rule
+        assert result["cap_dollars"] is None
+        assert result["warn"] is False
+
+    def test_uses_automation_run_budget_rule(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1", repo="myrepo")
+        _insert_pr_run_cost(conn, "run-1", 0, 8.0)   # over 5.0 cap
+        _insert_rule(conn, SCOPE_AUTOMATION_RUN, "myrepo", cap_dollars=5.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1")   # auto-detects rule
+        assert result["cap_dollars"] == pytest.approx(5.0)
+        assert result["over_budget"] is True
+
+    def test_stop_report_written_valid_json(self, tmp_path):
+        import pathlib
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-abc")
+        _insert_pr_run_cost(conn, "run-abc", 0, 10.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-abc", cap_dollars=5.0, orchestrator_dir=tmp_path)
+        assert result["stop_report_path"] is not None
+        report_path = pathlib.Path(result["stop_report_path"])
+        assert report_path.exists()
+        report = json.loads(report_path.read_text())
+        assert "advisory" in report
+        advisory_lower = report["advisory"].lower()
+        assert "cannot stop a live claude code run" in advisory_lower
+
+    def test_stop_report_not_written_when_under_budget(self, tmp_path):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 1.0)   # 20% of 5.0
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0, orchestrator_dir=tmp_path)
+        assert result["stop_report_path"] is None
+
+    def test_run_not_found_returns_error_key(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        conn.commit()
+        result = evaluate_run_budget(conn, "nonexistent", cap_dollars=5.0)
+        assert "error" in result
+
+    def test_current_spend_sums_pr_runs(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 1.0)
+        _insert_pr_run_cost(conn, "run-1", 1, 2.0)
+        _insert_pr_run_cost(conn, "run-1", 2, 3.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=10.0)
+        assert result["current_spend"] == pytest.approx(6.0, abs=1e-6)
+
+    def test_stop_report_advisory_mentions_advises_only(self, tmp_path):
+        import pathlib
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 10.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0, orchestrator_dir=tmp_path)
+        report = json.loads(pathlib.Path(result["stop_report_path"]).read_text())
+        assert "advises only" in report["advisory"].lower()
+
+    def test_note_field_mentions_advises_only(self):
+        from backend.budgets import evaluate_run_budget
+        conn = _make_run_conn()
+        _insert_run(conn, "run-1")
+        _insert_pr_run_cost(conn, "run-1", 0, 3.0)
+        conn.commit()
+        result = evaluate_run_budget(conn, "run-1", cap_dollars=5.0)
+        assert "advises only" in result["note"].lower()
+
+
+# ---------------------------------------------------------------------------
+# API test: GET /runs/{run_id}/budget-status
+# ---------------------------------------------------------------------------
+
+class TestRunBudgetStatusAPI:
+    """FR-006/FR-011 — TestClient tests for /runs/{run_id}/budget-status."""
+
+    @pytest.fixture()
+    def tmp_db(self, tmp_path, monkeypatch):
+        import backend.db as db_module
+        db_path = tmp_path / "test_budget_api.db"
+        monkeypatch.setattr(db_module, "DB_PATH", db_path)
+        db_module.init_db()
+        return db_path
+
+    @pytest.fixture()
+    def client(self, tmp_db):
+        from backend.api import app
+        from contextlib import asynccontextmanager
+        from fastapi.testclient import TestClient
+
+        @asynccontextmanager
+        async def noop_lifespan(a):
+            yield
+
+        app.router.lifespan_context = noop_lifespan
+        return TestClient(app, raise_server_exceptions=True)
+
+    def _seed_run(self, tmp_db, run_id="run-001", pr_costs=None):
+        if pr_costs is None:
+            pr_costs = [3.0, 4.0]
+        conn = sqlite3.connect(str(tmp_db))
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "INSERT INTO runs (run_id, repo, status, source) VALUES (?, ?, ?, ?)",
+            (run_id, "myrepo", "complete", "orchestrator"),
+        )
+        for i, cost in enumerate(pr_costs):
+            conn.execute(
+                "INSERT INTO pr_runs (run_id, pr_number, notional_cost) VALUES (?, ?, ?)",
+                (run_id, i, cost),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_returns_200_with_required_fields(self, tmp_db, client):
+        self._seed_run(tmp_db)
+        r = client.get("/runs/run-001/budget-status?cap_dollars=5.0")
+        assert r.status_code == 200
+        body = r.json()
+        assert "pct_used" in body
+        assert "warn" in body
+        assert "stop" in body
+        assert "crossing_pr_number" in body
+
+    def test_run_not_found_returns_404(self, tmp_db, client):
+        r = client.get("/runs/nonexistent-run-id/budget-status")
+        assert r.status_code == 404
+
+    def test_over_budget_fields_correct(self, tmp_db, client):
+        self._seed_run(tmp_db, pr_costs=[4.0, 4.0])  # 8.0 > 5.0 cap
+        r = client.get("/runs/run-001/budget-status?cap_dollars=5.0")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["over_budget"] is True
+        assert body["crossing_pr_number"] is not None
+        assert body["pct_used"] > 100.0
+
+    def test_under_budget_warn_false(self, tmp_db, client):
+        self._seed_run(tmp_db, pr_costs=[1.0, 1.0])  # 2.0 = 40% of 5.0
+        r = client.get("/runs/run-001/budget-status?cap_dollars=5.0")
+        body = r.json()
+        assert body["warn"] is False
+        assert body["stop"] is False

@@ -4,6 +4,11 @@ C11 — Budget Guardrails (advice-only, CTA-017).
 Pure computation: evaluate budget rules against current spend and emit
 advisor recommendations when a soft cap is crossed.
 
+PR7 adds FR-006/FR-011 run-level budget evaluation: maps automation_run
+budget rules to a specific runs row, computes warn_at_percent 75 /
+stop_at_percent 100 status, identifies which PR crossed the threshold,
+and writes a machine-readable stop report under .orchestrator/outputs/.
+
 IMPORTANT: ClaudeTokenAdvisor advises only — it cannot enforce a stop on a
 live Claude Code run. Stop-condition text is advice for users to wire into
 CLAUDE.md or Claude Code settings.
@@ -26,6 +31,10 @@ SCOPE_AUTOMATION_RUN = "automation_run"
 VALID_SCOPE_TYPES: frozenset[str] = frozenset({
     SCOPE_SESSION, SCOPE_REPO_DAILY, SCOPE_REPO_WEEKLY, SCOPE_AUTOMATION_RUN
 })
+
+# Run-level budget thresholds (FR-006/FR-011)
+WARN_AT_PCT = 75.0
+STOP_AT_PCT = 100.0
 
 # Current spend >= cap * this → critical (not just warning)
 _CRITICAL_MULTIPLIER = 1.5
@@ -247,3 +256,176 @@ def evaluate_budget_rules(
         })
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Run-level budget evaluation (FR-006/FR-011, PR7)
+# ---------------------------------------------------------------------------
+
+def _find_automation_run_cap(
+    conn: sqlite3.Connection,
+    repo: Optional[str],
+) -> Optional[float]:
+    """
+    Find the best-matching automation_run budget cap for a repo.
+    Prefers a rule with matching scope_value; falls back to global (scope_value IS NULL).
+    """
+    if repo:
+        row = conn.execute(
+            """
+            SELECT cap_dollars FROM budget_rules
+            WHERE scope_type = ? AND scope_value = ? AND enabled = 1
+            LIMIT 1
+            """,
+            (SCOPE_AUTOMATION_RUN, repo),
+        ).fetchone()
+        if row:
+            return float(row["cap_dollars"])
+    row = conn.execute(
+        """
+        SELECT cap_dollars FROM budget_rules
+        WHERE scope_type = ? AND scope_value IS NULL AND enabled = 1
+        LIMIT 1
+        """,
+        (SCOPE_AUTOMATION_RUN,),
+    ).fetchone()
+    return float(row["cap_dollars"]) if row else None
+
+
+def evaluate_run_budget(
+    conn: sqlite3.Connection,
+    run_id: str,
+    cap_dollars: Optional[float] = None,
+    orchestrator_dir=None,
+) -> dict:
+    """
+    Evaluate budget status for a specific orchestration run.
+
+    cap_dollars: explicit cap override; if None, looked up from automation_run
+                 budget rules matching the run's repo.
+    orchestrator_dir: if provided, writes a machine-readable stop report (JSON)
+                      there when the warn threshold (>=75%) is crossed.
+
+    Returns:
+        run_id, pct_used, warn (>=75%), stop (>=100%), over_budget,
+        crossing_pr_number (first PR to cross warn threshold), cap_dollars,
+        current_spend, stop_report_path.
+
+    ClaudeTokenAdvisor advises only — it cannot stop a live run.
+    Notional spend values are estimates.
+    """
+    run_row = conn.execute(
+        "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run_row is None:
+        return {
+            "run_id": run_id,
+            "error": "run not found",
+            "pct_used": 0.0,
+            "warn": False,
+            "stop": False,
+            "over_budget": False,
+            "crossing_pr_number": None,
+            "cap_dollars": None,
+            "current_spend": 0.0,
+            "stop_report_path": None,
+        }
+
+    run = dict(run_row)
+
+    if cap_dollars is None:
+        cap_dollars = _find_automation_run_cap(conn, run.get("repo"))
+
+    pr_rows = conn.execute(
+        """
+        SELECT pr_number, notional_cost
+        FROM pr_runs WHERE run_id = ? ORDER BY pr_number ASC
+        """,
+        (run_id,),
+    ).fetchall()
+
+    current_spend = sum(float(r["notional_cost"] or 0.0) for r in pr_rows)
+
+    if cap_dollars is None or cap_dollars <= 0:
+        return {
+            "run_id": run_id,
+            "pct_used": 0.0,
+            "warn": False,
+            "stop": False,
+            "over_budget": False,
+            "crossing_pr_number": None,
+            "cap_dollars": cap_dollars,
+            "current_spend": round(current_spend, 6),
+            "stop_report_path": None,
+            "note": (
+                "No automation_run budget rule configured. "
+                "ClaudeTokenAdvisor advises only — it cannot stop a live run."
+            ),
+        }
+
+    pct_used = round(current_spend / cap_dollars * 100.0, 1)
+    warn = pct_used >= WARN_AT_PCT
+    stop = pct_used >= STOP_AT_PCT
+    over_budget = current_spend >= cap_dollars
+
+    # Find first PR where cumulative cost crosses the warn threshold
+    crossing_pr_number: Optional[int] = None
+    cumulative = 0.0
+    warn_threshold = cap_dollars * WARN_AT_PCT / 100.0
+    for pr in pr_rows:
+        cumulative += float(pr["notional_cost"] or 0.0)
+        if cumulative >= warn_threshold:
+            crossing_pr_number = int(pr["pr_number"])
+            break
+
+    # Write stop report to orchestrator_dir when warn/stop triggered
+    stop_report_path: Optional[str] = None
+    if warn and orchestrator_dir is not None:
+        from pathlib import Path  # noqa: PLC0415
+
+        orch = Path(orchestrator_dir)
+        orch.mkdir(parents=True, exist_ok=True)
+        report = {
+            "run_id": run_id,
+            "pct_used": pct_used,
+            "warn": warn,
+            "stop": stop,
+            "over_budget": over_budget,
+            "crossing_pr_number": crossing_pr_number,
+            "cap_dollars": cap_dollars,
+            "current_spend": round(current_spend, 6),
+            "advisory": (
+                "ClaudeTokenAdvisor advises only — it cannot stop a live Claude Code run. "
+                "To enforce budget limits, add instructions to CLAUDE.md or Claude Code settings."
+            ),
+            "resume_strategy": (
+                f"Run has used {pct_used:.1f}% of the ${cap_dollars:.2f} notional budget. "
+                + (
+                    f"PR {crossing_pr_number} was the first to cross the "
+                    f"{WARN_AT_PCT:.0f}% warning threshold. "
+                    if crossing_pr_number is not None else ""
+                )
+                + "Consider pausing, reviewing expensive PRs, and restarting with a "
+                "tighter scope or lower-cost model."
+            ),
+        }
+        report_name = f"run_{run_id[:16]}_stop_report.json"
+        report_file = orch / report_name
+        report_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        stop_report_path = str(report_file)
+
+    return {
+        "run_id": run_id,
+        "pct_used": pct_used,
+        "warn": warn,
+        "stop": stop,
+        "over_budget": over_budget,
+        "crossing_pr_number": crossing_pr_number,
+        "cap_dollars": cap_dollars,
+        "current_spend": round(current_spend, 6),
+        "stop_report_path": stop_report_path,
+        "note": (
+            "ClaudeTokenAdvisor advises only — it cannot stop a live Claude Code run. "
+            "Notional spend values are estimates."
+        ),
+    }

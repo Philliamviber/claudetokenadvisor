@@ -622,6 +622,89 @@ def rule_session_risk(
     )
 
 
+def rule_loop_budget(
+    *,
+    session_id: Optional[str] = None,
+    loop_count: int = 0,
+    code_reviewer_calls: int = 0,
+    runtime_minutes: Optional[float] = None,
+    notional_cost: Optional[float] = None,
+    thresholds: Optional[dict] = None,
+) -> Optional[Recommendation]:
+    """
+    FR-006/FR-011 — Flag a PR/session exceeding the implement→review→fix loop budget.
+
+    Checks: max_fix_cycles, max_code_reviewer_calls,
+    max_runtime_minutes_per_pr, max_notional_cost_per_pr.
+    Returns None when all metrics are within budget.
+    ClaudeTokenAdvisor advises only — it cannot stop a live run.
+    """
+    from .runaway import LOOP_BUDGET_DEFAULTS  # noqa: PLC0415
+
+    if thresholds is None:
+        thresholds = LOOP_BUDGET_DEFAULTS
+
+    violations: list[str] = []
+
+    if code_reviewer_calls > thresholds["max_code_reviewer_calls"]:
+        violations.append(
+            f"code_reviewer_calls={code_reviewer_calls} > "
+            f"max={thresholds['max_code_reviewer_calls']}"
+        )
+
+    if loop_count > thresholds["max_fix_cycles"]:
+        violations.append(
+            f"loop_count={loop_count} > max_fix_cycles={thresholds['max_fix_cycles']}"
+        )
+
+    if runtime_minutes is not None and runtime_minutes > thresholds["max_runtime_minutes_per_pr"]:
+        violations.append(
+            f"runtime={runtime_minutes:.1f}m > "
+            f"max={thresholds['max_runtime_minutes_per_pr']}m"
+        )
+
+    if notional_cost is not None and notional_cost > thresholds["max_notional_cost_per_pr"]:
+        violations.append(
+            f"cost=${notional_cost:.4f} > "
+            f"max=${thresholds['max_notional_cost_per_pr']:.2f}"
+        )
+
+    if not violations:
+        return None
+
+    severity = "critical" if len(violations) >= 2 else "warning"
+    violation_str = "; ".join(violations)
+
+    return Recommendation(
+        session_id=session_id,
+        severity=severity,
+        type="loop_budget_exceeded",
+        message=f"Loop budget exceeded: {violation_str}",
+        reason=(
+            f"Session exceeds configured loop budget thresholds. "
+            f"Violations: {violation_str}. "
+            "Notional values are estimates."
+        ),
+        evidence=json.dumps({
+            "loop_count": loop_count,
+            "code_reviewer_calls": code_reviewer_calls,
+            "runtime_minutes": runtime_minutes,
+            "notional_cost": notional_cost,
+            "thresholds": thresholds,
+            "violations": violations,
+        }),
+        suggested_action=(
+            "Review the session to reduce implement→review→fix cycles. "
+            "Consider stopping and restarting with a clearer scope. "
+            "ClaudeTokenAdvisor advises only — it cannot stop a live Claude Code run."
+        ),
+        estimated_benefit=(
+            f"Staying within {thresholds['max_fix_cycles']} fix cycles per PR "
+            "avoids runaway implement→review→fix loops."
+        ),
+    )
+
+
 def rule_cache_economics(
     *,
     cache_hit_ratio: float,
