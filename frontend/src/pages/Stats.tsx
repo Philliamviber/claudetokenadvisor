@@ -4,8 +4,8 @@ import {
   LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts';
-import { getStats, getWindows, getCacheEconomics } from '../api';
-import type { StatsData, Window5h, CacheEconomics } from '../api';
+import { getStats, getWindows, getCacheEconomics, getQualityTrends } from '../api';
+import type { StatsData, Window5h, CacheEconomics, QualityTrends } from '../api';
 import { fmtTokens, fmtCost } from '../utils';
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444'];
@@ -14,6 +14,7 @@ export default function Stats() {
   const [data, setData] = useState<StatsData | null>(null);
   const [windows, setWindows] = useState<Window5h[]>([]);
   const [cacheEcon, setCacheEcon] = useState<CacheEconomics | null>(null);
+  const [qualityTrends, setQualityTrends] = useState<QualityTrends | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -25,8 +26,9 @@ export default function Stats() {
       getStats(windowId ? { window_id: windowId } : undefined),
       getWindows(),
       getCacheEconomics().catch(() => null),
+      getQualityTrends().catch(() => null),
     ])
-      .then(([s, w, ce]) => { setData(s); setWindows(w); setCacheEcon(ce); })
+      .then(([s, w, ce, qt]) => { setData(s); setWindows(w); setCacheEcon(ce); setQualityTrends(qt); })
       .catch(e => setError(String(e)))
       .finally(() => setLoading(false));
   }, [windowId]);
@@ -166,6 +168,9 @@ export default function Stats() {
 
       {/* Cache economics */}
       <CacheEconomicsCard cacheEcon={cacheEcon} />
+
+      {/* Quality trends */}
+      <QualityTrendsCard trends={qualityTrends} />
     </div>
   );
 }
@@ -235,6 +240,47 @@ function CacheEconomicsCard({ cacheEcon }: { cacheEcon: CacheEconomics | null })
       {cacheEcon.note && (
         <p className="mt-2 text-xs" style={{ color: 'var(--text-muted)' }}>{cacheEcon.note}</p>
       )}
+    </ChartCard>
+  );
+}
+
+// ── Quality Trends Card (FR-010) ───────────────────────────────────────────
+
+function QualityTrendsCard({ trends }: { trends: QualityTrends | null }) {
+  if (!trends || trends.trends.length === 0) return null;
+
+  const data = trends.trends.map(b => ({
+    week: b.week,
+    avg_score: b.avg_score,
+    count: b.count,
+  }));
+
+  return (
+    <ChartCard title="Prompt Quality Trend (Deterministic Score, Weekly)">
+      <ResponsiveContainer width="100%" height={220}>
+        <LineChart data={data}>
+          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+          <XAxis dataKey="week" tick={{ fontSize: 10 }} />
+          <YAxis domain={[0, 10]} tickFormatter={(v: unknown) => String(v)} tick={{ fontSize: 10 }} />
+          <Tooltip
+            formatter={(v: unknown, _: unknown, p: { payload?: { count?: number } }) => [
+              `${v}/10 (${p?.payload?.count ?? 0} prompt${(p?.payload?.count ?? 0) !== 1 ? 's' : ''})`,
+              'Avg deterministic score',
+            ]}
+          />
+          <Legend />
+          <Line
+            type="monotone"
+            dataKey="avg_score"
+            stroke={COLORS[0]}
+            dot
+            name="Avg quality score"
+          />
+        </LineChart>
+      </ResponsiveContainer>
+      <p className="mt-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+        Only prompts scanned via the quality check are included. Run checks from Prompt Detail pages.
+      </p>
     </ChartCard>
   );
 }

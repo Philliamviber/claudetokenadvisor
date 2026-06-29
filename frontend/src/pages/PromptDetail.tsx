@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { getPrompt, reviewPrompt, getPromptFanout, getPromptSafety } from '../api';
-import type { PromptDetail, Review, PromptFanout, FanoutTreeNode, InitialPromptShare, PromptSafety } from '../api';
+import { getPrompt, reviewPrompt, getPromptFanout, getPromptSafety, getPromptQuality } from '../api';
+import type { PromptDetail, Review, PromptFanout, FanoutTreeNode, InitialPromptShare, PromptSafety, PromptQuality } from '../api';
 import { fmtTokens, fmtCost, fmtDate, scoreBadgeClass } from '../utils';
 
 export default function PromptDetailPage() {
@@ -16,6 +16,8 @@ export default function PromptDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [safety, setSafety] = useState<PromptSafety | null>(null);
   const [safetyLoading, setSafetyLoading] = useState(false);
+  const [quality, setQuality] = useState<PromptQuality | null>(null);
+  const [qualityLoading, setQualityLoading] = useState(false);
 
   const load = () => {
     if (!id) return;
@@ -41,6 +43,19 @@ export default function PromptDetailPage() {
       // non-fatal
     } finally {
       setSafetyLoading(false);
+    }
+  };
+
+  const handleQualityScan = async () => {
+    if (!id) return;
+    setQualityLoading(true);
+    try {
+      const q = await getPromptQuality(id);
+      setQuality(q);
+    } catch {
+      // non-fatal
+    } finally {
+      setQualityLoading(false);
     }
   };
 
@@ -148,6 +163,27 @@ export default function PromptDetailPage() {
                   style={{ background: 'var(--accent)', color: '#fff', opacity: safetyLoading ? 0.6 : 1 }}
                 >
                   {safetyLoading ? 'Scanning…' : 'Run scan'}
+                </button>
+              </div>
+            )}
+          </Card>
+
+          {/* Quality check */}
+          <Card title="Prompt Quality">
+            {quality ? (
+              <QualityPanel quality={quality} />
+            ) : (
+              <div className="flex items-center gap-3">
+                <p className="text-sm flex-1" style={{ color: 'var(--text-muted)' }}>
+                  Deterministic quality checks: scope, acceptance criteria, gate, stop condition, loop budget.
+                </p>
+                <button
+                  onClick={handleQualityScan}
+                  disabled={qualityLoading}
+                  className="px-3 py-1.5 rounded text-xs font-medium"
+                  style={{ background: 'var(--accent)', color: '#fff', opacity: qualityLoading ? 0.6 : 1 }}
+                >
+                  {qualityLoading ? 'Checking…' : 'Run check'}
                 </button>
               </div>
             )}
@@ -622,6 +658,84 @@ function SafetyPanel({ safety }: { safety: PromptSafety }) {
           <p className="text-xs" style={{ color: '#16a34a' }}>No truncation detected</p>
         )}
       </div>
+    </div>
+  );
+}
+
+// ── Quality Panel (FR-010) ────────────────────────────────────────────────────
+
+const _QUALITY_CHECK_LABELS: Record<string, { label: string; positive: boolean }> = {
+  has_single_pr_scope:      { label: 'Single PR scope defined',     positive: true },
+  has_acceptance_criteria:  { label: 'Acceptance criteria present',  positive: true },
+  has_gate_or_precondition: { label: 'Gate / precondition present',  positive: true },
+  has_stop_condition:       { label: 'Stop condition / handoff',     positive: true },
+  has_loop_budget:          { label: 'Loop budget defined',          positive: true },
+  has_encoding_artifacts:   { label: 'No encoding artifacts',        positive: false },
+  has_truncation_risk:      { label: 'No truncation risk',           positive: false },
+  has_repeated_boilerplate: { label: 'No repeated boilerplate',      positive: false },
+};
+
+function QualityPanel({ quality }: { quality: PromptQuality }) {
+  const { checks, score, suggestions } = quality;
+
+  const scoreColor =
+    score >= 8 ? '#10b981'
+    : score >= 5 ? '#f59e0b'
+    : '#ef4444';
+
+  return (
+    <div className="space-y-3">
+      {/* Score badge */}
+      <div className="flex items-center gap-3">
+        <span
+          className="text-2xl font-bold px-3 py-1 rounded"
+          style={{ background: `${scoreColor}22`, color: scoreColor }}
+        >
+          {score}/10
+        </span>
+        <span className="text-sm font-medium" style={{ color: 'var(--text)' }}>
+          Deterministic quality score
+        </span>
+      </div>
+
+      {/* Check list */}
+      <div className="space-y-1">
+        {Object.entries(_QUALITY_CHECK_LABELS).map(([key, meta]) => {
+          const raw = checks[key as keyof typeof checks];
+          const pass = meta.positive ? raw : !raw;
+          return (
+            <div key={key} className="flex items-center gap-2 text-xs">
+              <span style={{ color: pass ? '#10b981' : '#ef4444', flexShrink: 0 }}>
+                {pass ? '✓' : '✗'}
+              </span>
+              <span style={{ color: pass ? 'var(--text)' : 'var(--text-muted)' }}>
+                {meta.label}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Suggestions */}
+      {suggestions.length > 0 && (
+        <div className="mt-2">
+          <div className="text-xs font-semibold mb-1" style={{ color: 'var(--text-muted)' }}>
+            SUGGESTIONS
+          </div>
+          <ul className="space-y-1">
+            {suggestions.map((s, i) => (
+              <li key={i} className="text-xs flex gap-2">
+                <span style={{ color: '#f59e0b', flexShrink: 0 }}>→</span>
+                <span style={{ color: 'var(--text)' }}>{s}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+        Deterministic only — no API key required.
+      </p>
     </div>
   );
 }

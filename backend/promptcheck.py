@@ -174,3 +174,164 @@ def run_safety_checks(text: str | None) -> dict:
         "truncation": trunc,
         "would_block": enc["would_block"] or trunc["would_block"],
     }
+
+
+# ── deterministic quality scoring (FR-010) ────────────────────────────────────
+
+# Checks where True = the good feature IS present (contributes +1 to score)
+_POSITIVE_CHECKS = frozenset({
+    "has_single_pr_scope",
+    "has_acceptance_criteria",
+    "has_gate_or_precondition",
+    "has_stop_condition",
+    "has_loop_budget",
+})
+# Checks where True = a problem IS present (False contributes +1 to score)
+_NEGATIVE_CHECKS = frozenset({
+    "has_encoding_artifacts",
+    "has_truncation_risk",
+    "has_repeated_boilerplate",
+})
+
+_SCOPE_HINTS = [
+    "your scope", "only this", "do only this", "scope (do only",
+    "this scope", "pr scope", "single pr", "do only", "this task",
+    "your scope (do",
+]
+_AC_HINTS = [
+    "acceptance", "you must be able to demonstrate",
+    "ac:", "criteria", "must pass", "must demonstrate", "must show",
+    "acceptance items",
+]
+_GATE_HINTS = [
+    "gate", "precondition", "prerequisite", "depends on",
+    "gate / precondition", "gate/precondition", "pytest green",
+]
+_STOP_HINTS = [
+    "stop condition", "do not start", "do not proceed", "stay strictly",
+    "handoff", "stay inside", "must stop", "strictly inside",
+    "required outputs", "halt the chain",
+]
+_LOOP_HINTS = [
+    "loop budget", "bounded loop", "one bounded", "loop limit",
+    "→review", "->review", "implement→", "loop, then stop",
+]
+
+
+def score_quality(text: str) -> dict:
+    """
+    FR-010: Deterministic prompt quality checks — no LLM call.
+
+    Returns:
+        checks:      dict[str, bool]  — per-check result (True = present)
+        score:       int  0-10        — deterministic quality score
+        suggestions: list[str]        — rewrite hints for failing checks
+    """
+    from collections import Counter  # noqa: PLC0415
+
+    t = text or ""
+    tl = t.lower()
+
+    # ── positive checks (True = good feature present) ─────────────────────────
+
+    has_single_pr_scope = (
+        any(p in tl for p in _SCOPE_HINTS)
+        or bool(re.search(r'\bthis\s+pr\b', tl))
+    )
+
+    has_acceptance_criteria = any(p in tl for p in _AC_HINTS)
+
+    has_gate_or_precondition = (
+        any(p in tl for p in _GATE_HINTS)
+        or bool(re.search(r"pr\d+\s+green", tl))
+    )
+
+    has_stop_condition = (
+        any(p in tl for p in _STOP_HINTS)
+        or bool(re.search(r"do not start the next", tl))
+    )
+
+    has_loop_budget = (
+        any(p in tl for p in _LOOP_HINTS)
+        or bool(re.search(r"implement.*review.*loop", tl))
+        or bool(re.search(r"loop.*then\s+stop", tl))
+    )
+
+    # ── negative checks (True = problem present; False = clean) ───────────────
+
+    enc = scan_encoding(t)
+    # Any encoding artifact (even one) is a quality signal
+    has_encoding_artifacts = enc["encoding_warning_count"] > 0
+
+    trunc = scan_truncation(t)
+    has_truncation_risk = trunc["would_block"]
+
+    # Repeated boilerplate: any non-trivial line (>= 50 chars) appearing 2+ times
+    non_trivial = [ln.strip() for ln in t.splitlines() if len(ln.strip()) >= 50]
+    counts = Counter(non_trivial)
+    has_repeated_boilerplate = any(c >= 2 for c in counts.values())
+
+    checks: dict[str, bool] = {
+        "has_single_pr_scope":      has_single_pr_scope,
+        "has_acceptance_criteria":  has_acceptance_criteria,
+        "has_gate_or_precondition": has_gate_or_precondition,
+        "has_stop_condition":       has_stop_condition,
+        "has_loop_budget":          has_loop_budget,
+        "has_encoding_artifacts":   has_encoding_artifacts,
+        "has_truncation_risk":      has_truncation_risk,
+        "has_repeated_boilerplate": has_repeated_boilerplate,
+    }
+
+    # Score: one point per passing condition (positive=True, negative=False)
+    passing = sum(
+        1 for k, v in checks.items()
+        if (k in _POSITIVE_CHECKS and v) or (k in _NEGATIVE_CHECKS and not v)
+    )
+    score = round(passing / len(checks) * 10)
+
+    # Rewrite suggestions for each failing condition
+    suggestions: list[str] = []
+    if not has_single_pr_scope:
+        suggestions.append(
+            "Add a clear scope statement, e.g. 'Your scope (do ONLY this): ...'"
+        )
+    if not has_acceptance_criteria:
+        suggestions.append(
+            "Add an 'Acceptance' section with testable criteria: "
+            "'you must be able to demonstrate X passes'"
+        )
+    if not has_gate_or_precondition:
+        suggestions.append(
+            "Add a 'Gate / precondition' section: e.g. 'PR5 green; pytest green'"
+        )
+    if not has_stop_condition:
+        suggestions.append(
+            "Add a stop condition: 'Stay strictly inside this PR's scope. "
+            "Do not start the next milestone.'"
+        )
+    if not has_loop_budget:
+        suggestions.append(
+            "Specify a loop budget: 'one bounded implement→review loop, then stop'"
+        )
+    if has_encoding_artifacts:
+        suggestions.append(
+            f"Fix {enc['encoding_warning_count']} encoding artifact(s) "
+            "(replacement chars or mojibake sequences detected)"
+        )
+    if has_truncation_risk:
+        suggestions.append(
+            "Text may be truncated: "
+            + (trunc.get("blocking_reason") or "truncation signal detected")
+        )
+    if has_repeated_boilerplate:
+        top = max(counts, key=lambda k: counts[k])
+        suggestions.append(
+            f"Remove repeated boilerplate (e.g. line '{top[:60]}…' appears "
+            f"{counts[top]}× — reduces clarity and wastes tokens)"
+        )
+
+    return {
+        "checks":      checks,
+        "score":       score,
+        "suggestions": suggestions,
+    }

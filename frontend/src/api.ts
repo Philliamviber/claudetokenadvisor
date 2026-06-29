@@ -301,6 +301,42 @@ export interface PromptSafety {
 export const getPromptSafety = (id: string) =>
   api.get<PromptSafety>(`/prompts/${id}/safety`).then(r => r.data);
 
+// ── Prompt quality (FR-010) ────────────────────────────────────────────────
+
+export interface PromptQualityChecks {
+  has_single_pr_scope: boolean;
+  has_acceptance_criteria: boolean;
+  has_gate_or_precondition: boolean;
+  has_stop_condition: boolean;
+  has_loop_budget: boolean;
+  has_encoding_artifacts: boolean;
+  has_truncation_risk: boolean;
+  has_repeated_boilerplate: boolean;
+}
+
+export interface PromptQuality {
+  prompt_uuid: string;
+  checks: PromptQualityChecks;
+  score: number;
+  suggestions: string[];
+}
+
+export interface QualityTrendBucket {
+  week: string;
+  avg_score: number;
+  count: number;
+}
+
+export interface QualityTrends {
+  trends: QualityTrendBucket[];
+}
+
+export const getPromptQuality = (id: string) =>
+  api.get<PromptQuality>(`/prompts/${id}/quality`).then(r => r.data);
+
+export const getQualityTrends = () =>
+  api.get<QualityTrends>('/quality/trends').then(r => r.data);
+
 // ── Recommendation feed ────────────────────────────────────────────────────
 
 export interface Recommendation {

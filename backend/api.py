@@ -542,6 +542,110 @@ def get_prompt_safety(prompt_uuid: str):
         conn.close()
 
 
+@app.get("/prompts/{prompt_uuid}/quality")
+def get_prompt_quality(prompt_uuid: str):
+    """
+    FR-010 — Run deterministic quality checks on a prompt's user_text.
+    Persists check map + score into prompts.quality; no API key required.
+    """
+    from .promptcheck import score_quality  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT user_text, quality FROM prompts WHERE prompt_uuid = ?",
+            (prompt_uuid,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+
+        user_text = row["user_text"] or ""
+        result = score_quality(user_text)
+
+        # Merge with any existing quality data (e.g. safety scan summary)
+        existing: dict = {}
+        if row["quality"]:
+            try:
+                existing = json.loads(row["quality"])
+            except (ValueError, TypeError):
+                pass
+
+        quality_data = {
+            **existing,
+            "checks": result["checks"],
+            "deterministic_score": result["score"],
+            "suggestions": result["suggestions"],
+        }
+        conn.execute(
+            "UPDATE prompts SET quality = ? WHERE prompt_uuid = ?",
+            (json.dumps(quality_data), prompt_uuid),
+        )
+        conn.commit()
+
+        return {
+            "prompt_uuid": prompt_uuid,
+            "checks": result["checks"],
+            "score": result["score"],
+            "suggestions": result["suggestions"],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/quality/trends")
+def get_quality_trends():
+    """
+    FR-010 — Weekly-bucketed average deterministic quality score.
+
+    Only considers prompts that have been quality-scanned
+    (prompts.quality has a deterministic_score field).
+    Returns [{week, avg_score, count}] ordered chronologically.
+    """
+    import json  # noqa: PLC0415
+    from collections import defaultdict  # noqa: PLC0415
+
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT STRFTIME('%Y-W%W', timestamp) AS week, quality
+            FROM prompts
+            WHERE quality IS NOT NULL
+            ORDER BY timestamp ASC
+            """
+        ).fetchall()
+
+        weekly: dict = defaultdict(lambda: {"scores": [], "count": 0})
+        for row in rows:
+            week = row["week"]
+            if not week:
+                continue
+            try:
+                q = json.loads(row["quality"])
+            except (ValueError, TypeError):
+                continue
+            score = q.get("deterministic_score")
+            if score is None:
+                continue
+            weekly[week]["scores"].append(float(score))
+            weekly[week]["count"] += 1
+
+        trends = [
+            {
+                "week": week,
+                "avg_score": round(sum(d["scores"]) / len(d["scores"]), 2),
+                "count": d["count"],
+            }
+            for week, d in sorted(weekly.items())
+            if d["count"] > 0
+        ]
+
+        return {"trends": trends}
+    finally:
+        conn.close()
+
+
 @app.get("/prompts/safety/summary")
 def get_safety_summary(
     encoding_min: int = Query(1, description="Min encoding warnings to flag"),
