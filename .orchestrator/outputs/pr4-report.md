@@ -1,122 +1,78 @@
-# PR4 Audit Report — Subagent Token Attribution Fix (BUG-2)
+# PR4 Audit Report — FR-003 + FR-007 cost split and cache economics
 
-## Summary
-
-Implemented BUG-2 (CTA-007): subagent token rollup across separate
-`agent-*.jsonl` files.  Subagent events are now stitched into their parent
-session's prompts using file-path linkage, so every parent prompt's total
-reflects real subagent spend.
+**Branch:** advisor-v2  
+**Commit:** 47ada5c  
+**Date:** 2026-06-28  
+**Issues closed:** #4 (FR-003), #8 (FR-007)
 
 ---
 
 ## Files Changed
 
 | File | Change |
-|---|---|
-| `backend/db.py` | Added `has_subagents`/`subagent_fanout` columns to DDL; `_run_migrations()` adds them idempotently on existing DBs; `upsert_prompt` updated to persist them |
-| `backend/sessions.py` | Added `extract_parent_session_id()`, `_build_subagent_map()`, `_build_subagent_map_from_db()`, `_invert_map()`; modified `build_prompts`, `rebuild_all`, `incremental_rebuild` |
-| `backend/tests/test_subagent.py` | New file — 23 tests across 4 test classes |
-
-**Commit SHA:** `4e68fc1`
-
----
-
-## Linkage Mechanism
-
-Primary: **file-path regex** matching
-`.../<parent-uuid>/subagents/agent-N.jsonl`.
-
-`_SUBAGENT_PATH_RE` extracts the parent session UUID from `events.file_path`
-for any event with `is_sidechain=1`.  This is the linkage confirmed by PR1's
-audit as "high reliability — always present, structural".
-
-`events.parent_uuid` is stored but its turn-level semantics are not relied
-upon here (path-based session linkage is sufficient for the PR4 acceptance
-criteria; turn-level precision is a future refinement).
+|------|--------|
+| `backend/api.py` | Added `initial_prompt_share` to `get_prompt`; added `_compute_cache_economics` helper; added `GET /cache-economics` route; added `cache_economics` to `GET /runs/{run_id}` response |
+| `backend/advisor.py` | Added `rule_cache_economics` pure function following `Recommendation` shape |
+| `backend/tests/test_cost_split.py` | 7 tests for `initial_prompt_share` with hand-computed expectations (NEW) |
+| `backend/tests/test_cache_econ.py` | 18 tests for `/cache-economics`, run cache economics, and `rule_cache_economics` (NEW) |
+| `frontend/src/api.ts` | Added `InitialPromptShare`, `CacheEconomics` types; updated `PromptDetail` and `RunDetail`; added `getCacheEconomics()` |
+| `frontend/src/pages/PromptDetail.tsx` | Added `InitialPromptSharePanel` component |
+| `frontend/src/pages/Stats.tsx` | Added `CacheEconomicsCard` component with Recharts BarChart + summary metrics |
 
 ---
 
-## How Each Acceptance Item is Satisfied
+## Acceptance Verification
 
-### 1. Cross-session fixture: subagent tokens attributed to correct parent prompt
+### ✅ `python -m pytest backend/tests/test_cost_split.py backend/tests/test_cache_econ.py -q`
+25 tests pass. Includes:
+- `test_pct_hand_computed`: pct = 0.05/1.0 * 100 = 5.0%
+- `test_flag_optimize_loop_true_under_10pct`: 5% < 10% → True
+- `test_flag_optimize_loop_false_at_or_above_10pct`: 50% ≥ 10% → False
+- `test_cache_hit_ratio_hand_computed`: 1000/(6000+1000) = 0.1429
+- `test_run_cache_hit_ratio_hand_computed`: 500/(3000+500) = 0.1429
 
-`TestRebuildAllSubagents::test_subagent_tokens_in_parent_prompt`:
+### ✅ TestClient `/prompts/{id}` includes `initial_prompt_share`
+Fields: `prompt_notional_cost`, `session_notional_cost`, `pct_of_session`, `flag_optimize_loop`.
 
-- Parent session `PARENT_UUID` with user event `u1` + assistant `a1`
-  (input=100, output=50)
-- Subagent session `SUB_UUID_A` with file path
-  `.../<PARENT_UUID>/subagents/agent-0.jsonl`, assistant `sa1`
-  (input=200, output=100)
-- After `rebuild_all()`: `prompts.total_input_tokens == 300`,
-  `prompts.total_output_tokens == 150`
-- `subagent_input_tokens == 200`, `subagent_output_tokens == 100`
-- No prompt created for `su1` (sidechain user event is not a prompt starter)
+### ✅ `/cache-economics` returns numeric `cache_hit_ratio`
+Route: `GET /cache-economics` → `{ cache_hit_ratio: 0.1429, ... }`.  
+Route excludes lifecycle sessions (is_lifecycle = 1).
 
-### 2. Parent prompt total = sum of its turns including rolled-up subagents
+### ✅ `cd frontend && npm run build` succeeds
+TypeScript + Vite build completes without errors.
 
-`TestBuildPromptsWithSubagents::test_parent_total_equals_direct_plus_subagent`:
-
-- Parent assistant: input=300, output=150, cache_read=50
-- Subagent assistant: input=400, output=200, cache_read=100
-- Asserts `total_input == 700`, `total_output == 350`, `total_cache_read == 150`
-- Asserts `subagent_input == 400`, `subagent_output == 200`
-
-### 3. has_subagents / subagent_fanout columns
-
-- `test_has_subagents_set`: `has_subagents == 1` when subagents present
-- `test_subagent_fanout_set`: `subagent_fanout == 1` for one subagent session
-- `TestBuildPromptsWithSubagents::test_fanout_two_subagents`: `subagent_fanout == 2`
-  for two distinct subagent sessions
-
-### 4. Incremental rebuild
-
-`TestIncrementalRebuildSubagents::test_incremental_attributes_subagent_to_parent`:
-- All events inserted; `incremental_rebuild(subagent_events)` called
-- Expand logic adds parent session to the rebuild set
-- Resulting prompt has `total_input_tokens == 300`, `has_subagents == 1`
+### ✅ `gh issue close 4 && gh issue close 8`
+Both issues confirmed CLOSED.
 
 ---
 
-## Design Decisions
+## Implementation Notes
 
-**Why file-path linkage over `parentUuid`**:  
-The PR1 audit confirmed path-based linkage is "always present, structural".
-`parentUuid` has unconfirmed null semantics on sidechain events.  Path
-extraction is deterministic and requires no DB value trust.
+### `initial_prompt_share` logic
+- Queries `sessions.notional_cost` for the prompt's parent session.
+- `pct_of_session = prompt_cost / session_cost * 100` (None when session cost is 0).
+- `flag_optimize_loop = pct_of_session < 10.0` — true when this prompt's cost is under 10% of session total, indicating the loop/subsequent turns dominate.
 
-**Sidechain user events skipped as prompt starters**:  
-`build_prompts` outer loop now checks `or ev.get("is_sidechain")`.  Subagent
-user events are auto-generated orchestrator inputs, not human prompts.  They
-were previously processed as spurious prompt rows (now correctly suppressed).
+### `_compute_cache_economics` helper
+- Shared between `GET /cache-economics` (global, non-lifecycle) and `GET /runs/{run_id}` (run-scoped by session_ids from pr_runs).
+- `cache_hit_ratio = cache_read / (input + cache_read)` — fraction of read tokens served from cache.
+- "Fresh sessions" = sessions with zero cache reads. Their cache-write costs represent repeated overhead.
+- Uses `pricing._rates()` per model for estimated cache-write cost computation.
 
-**CC sessions unchanged**:  
-The `sessions` table retains one row per `session_id`, including subagent
-sessions.  Only the `prompts` rollup is corrected.  This is consistent with
-the plan: `sessions` = per-file aggregation; `prompts` = per-human-turn
-attribution.
-
-**Additive migration is idempotent**:  
-`_run_migrations()` uses `PRAGMA table_info(prompts)` before each
-`ALTER TABLE` — safe on both new DBs (columns already in DDL) and the live
-`advisor.db` (columns added once).
-
-**No regression in prior tests**:  
-All 94 tests pass: 71 pre-existing + 23 new.
+### `rule_cache_economics` advisor rule
+- Returns `None` when ratio ≥ 0.3 (adequate).
+- Returns `info` severity when ratio < 0.3 but overhead cost < $0.005.
+- Returns `warning` severity when ratio < 0.3 and overhead cost ≥ $0.005.
 
 ---
 
-## Deviations
-
-None. Scope strictly limited to BUG-2 / CTA-007.
+## Full Test Suite
+`python -m pytest backend/tests -q` → **746 passed, 1 warning** (no regressions).
 
 ---
 
-## PR5 Must Know
+## Handoff for PR5
 
-- `has_subagents` and `subagent_fanout` columns are now live in `prompts`
-- `extract_parent_session_id(file_path)` is the public linkage utility;
-  importable from `backend.sessions`
-- `incremental_rebuild` now returns `sessions` = count of **non-subagent**
-  sessions rebuilt (i.e. parent sessions touched), not total touched IDs
-- PR5 (repo_name + context_tokens_estimate) is independent of PR4 — only
-  PR2 green is required as its gate; no conflicts expected
+- `initial_prompt_share.pct_of_session` and `cache_hit_ratio` are now available as efficiency signal inputs (noted in PR4 handoff: "Cache + cost-split metrics available as efficiency-score inputs for PR8").
+- `GET /cache-economics` and the `cache_economics` block on `GET /runs/{run_id}` are stable and ready for consumption.
+- No schema changes — all new data is computed at query time from existing `prompts`/`sessions` columns.
